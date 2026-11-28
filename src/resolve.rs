@@ -531,7 +531,12 @@ const LOCAL_REFRESH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// origin mint is 1.5-2.3 s cold and 0.2-0.8 s warm, and the rungs run sequentially
 /// only on FAILURE: the rung that answers ends the refresh, so an ordinary request
 /// pays one of them, never all.
-const FRESH_ORIGIN_SECS: u64 = 3;
+// 2026-11-28: 3 -> 10. This rung calls the origin's fresh resolve, which for a code
+// this bot has never held performs a real Telegram send before it can answer. Measured
+// on the Node gate: 1.0-6.2 s, and 3 s cut most cold codes off. A timeout here is not a
+// "miss" - it is a transport failure, which arms httpc::WP_DOWN_SECS and takes every
+// other code down with it for the length of that window.
+const FRESH_ORIGIN_SECS: u64 = 10;
 
 /// One way to get a live reference for a refused one, in the order they are tried.
 ///

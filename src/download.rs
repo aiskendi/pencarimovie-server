@@ -150,11 +150,29 @@ const PREFLIGHT_BUDGET_SECS: u64 = 20;
 /// eventually got, i.e. the client was told to retry in five seconds half a
 /// minute late. A resolve that needs longer than this is the origin being busy,
 /// and the honest, useful answer is then the retryable 503.
-const PREFLIGHT_RESOLVE_SECS: u64 = 6;
+// 2026-11-28: 6 -> 13. The origin now serves resolve from a Node gate instead of
+// php-fpm, and a COLD short_code (one this bot has never held) must make a real
+// Telegram send before it can answer: measured 1.0-6.2 s, occasionally more when the
+// holders chosen first are flood-limited. At 6 s those cold resolves were cut off,
+// `wp_note_status(0)` saw a transport failure rather than an answer, and that armed the
+// 45 s origin-down gate - so ONE slow code made every following code fail instantly
+// with ORIGIN_BUSY. That is the "sometimes it works, sometimes it does not" report.
+// 13 is the ceiling the PaaS router allows: PRIME_GATE_WAIT_SECS_PAAS*2 (16) + 13 = 29,
+// which still fits inside the 30 s H12 limit pinned by
+// `a_paas_first_byte_fits_inside_the_router_timeout`.
+const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 
 /// Absolute ceiling on the whole pre-flight, across however many budget refreshes
 /// it earns, so a pathological resolve chain cannot hold a worker for minutes.
-const PREFLIGHT_HARD_CAP_SECS: u64 = 45;
+///
+/// 2026-11-28: 45 -> 25. 45 sits ABOVE the 30 s a PaaS router allows (Heroku answers
+/// H12 to a request that has produced nothing by then), so the cap could never protect
+/// the thing it was named for: a slow resolve chain ran to 50 s and the router killed
+/// the connection with no body at all — a broken install that looks like a dead file.
+/// Keeping the ceiling under 30 s means the handler always gets to answer with the
+/// retryable 503 instead. The same bound is what
+/// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
+const PREFLIGHT_HARD_CAP_SECS: u64 = 25;
 
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {

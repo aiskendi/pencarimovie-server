@@ -552,6 +552,14 @@ enum Refresh {
     /// NOT read directly: this rung SENDs it once and answers with the reply's id.
     /// (The `force=1&nocache=1` answer is the one that is used as-is.)
     OriginFresh,
+    /// The origin's PLAIN resolve — no `fresh=1`. This is the cheap rung, and it is
+    /// first for a reason: the origin answers it from the id the destination bot's own
+    /// webhook published (`tgfile_mint_{bot}_{code}`), which is a round trip of ~50 ms
+    /// warm. Measured 2026-11-29: without this rung a WARM code whose held reference had
+    /// decayed paid the full cold path, 15.7 s for `Jius3X` and 18.5 s then busy for
+    /// `0B0bs3`, while the ids were already sitting in Redis and the origin was never
+    /// asked for them.
+    OriginCached,
 }
 
 /// The rungs, in order, for one refused reference.
@@ -586,6 +594,11 @@ fn refresh_rungs(
         out.push(Refresh::Local(id.clone(), "minted_id"));
     }
     if origin_up {
+        // The CHEAP origin rung first: a plain resolve is answered from the id the
+        // destination's webhook already published (~50 ms warm), while `fresh=1` is the
+        // cold path and costs seconds. A warm code that only needs its reference
+        // refreshed must never pay for a cold mint.
+        out.push(Refresh::OriginCached);
         out.push(Refresh::OriginFresh);
     }
     if let Some(id) = held {
@@ -646,6 +659,53 @@ fn fresh_body(res: Value, held: Option<&str>) -> Result<Value, &'static str> {
 /// The id is reported back to the origin: whether the origin's fresh branch writes
 /// `tg_file_id` itself is not documented, and a duplicate upsert is cheap while a
 /// cold next resolve is not.
+/// The origin's PLAIN resolve: no `fresh=1`, so it is served from whatever the origin
+/// already holds for `(bot, code)` — normally the id the destination's own webhook
+/// published, which is a warm round trip of ~50 ms.
+///
+/// This exists because a refused reference on a WARM code used to fall straight into the
+/// cold path. Measured 2026-11-29: `Jius3X` 15.7 s and `0B0bs3` 18.5 s then busy, while
+/// `tgfile_mint_*` for both was already populated. The plain answer is used AS-IS (like
+/// `force=1&nocache=1`), because the id belongs to this bot — no sendMedia is needed to
+/// make it addressable. The timeout is deliberately short: a warm hit is ~50 ms, and a
+/// cold miss must fall through to `OriginFresh` rather than spend the budget here.
+async fn origin_cached(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
+    const CACHED_ORIGIN_SECS: u64 = 3;
+    let url = format!("{}/resolve-file", wp_api_base());
+    let params = vec![
+        ("short_code".to_string(), short_code.to_string()),
+        ("bot_id".to_string(), bot_id.to_string()),
+    ];
+    let (res, status) =
+        http_json_h_status_body(&url, &params, "GET", CACHED_ORIGIN_SECS, &[]).await;
+
+    let id = ["file_id_mt", "file_id_tmp", "file_id"]
+        .iter()
+        .map(|k| jstr(&res, k))
+        .find(|s| !s.is_empty())?;
+
+    // The caller's own refused id is not a refresh: accepting it would hand back the
+    // dead reference and skip the rungs that can still work.
+    let held = held.map(str::trim).filter(|s| !s.is_empty());
+    if held == Some(id.as_str()) {
+        return None;
+    }
+    if jstr(&res, "ok") != "1" && !res.get("file_id").is_some() {
+        return None;
+    }
+
+    log(
+        "origin served the cached id - no cold resolve needed",
+        &serde_json::json!({
+            "short_code": short_code,
+            "bot_id": bot_id,
+            "status": status,
+        }),
+    );
+    save_resolve_cache(short_code, bot_id, &res);
+    Some(res)
+}
+
 async fn origin_fresh(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
     let url = format!("{}/resolve-file", wp_api_base());
     let params = vec![
@@ -755,6 +815,13 @@ async fn refresh_before_origin(
             Refresh::Local(id, label) => {
                 if let Some(new_id) = one_local(short_code, bot, &id, label).await {
                     return Some(id_body(short_code, bot, &new_id));
+                }
+            }
+            Refresh::OriginCached => {
+                if let Some(body) = origin_cached(short_code, bot, held).await {
+                    // Used AS-IS: the id belongs to this bot, so it is readable without
+                    // spending a sendMedia.
+                    return Some(body);
                 }
             }
             Refresh::OriginFresh => {
@@ -1884,20 +1951,24 @@ mod tests {
     /// `MEDIA_EMPTY` for. The order IS the change, so it is pinned with no network.
     #[test]
     fn a_refused_reference_tries_the_fresh_mint_before_the_callers_id() {
-        // Nothing local: the origin's fresh mint is the only rung left.
+        // Nothing local: the origin's cheap resolve comes first, because for a WARM code
+        // it is answered from the id the destination's webhook already published (~50 ms)
+        // and only a genuinely cold code should pay for `fresh=1`. Measured 2026-11-29:
+        // Jius3X 15.7 s and 0B0bs3 18.5 s-then-busy with the ids already in Redis.
         assert_eq!(
             refresh_rungs("rungA", "botA", None, true),
-            vec![Refresh::OriginFresh]
+            vec![Refresh::OriginCached, Refresh::OriginFresh]
         );
         assert!(
             refresh_rungs("rungA", "botA", None, false).is_empty(),
             "an origin that is down leaves nothing local to try"
         );
-        // The caller's id alone: fresh first, then that id as the fallback, so an
-        // origin that ignores `fresh` costs one call and loses nothing.
+        // The caller's id alone: cached, then fresh, then that id as the fallback, so an
+        // origin that ignores both costs two calls and loses nothing.
         assert_eq!(
             refresh_rungs("rungA", "botA", Some("caller-held"), true),
             vec![
+                Refresh::OriginCached,
                 Refresh::OriginFresh,
                 Refresh::Local("caller-held".into(), "caller_id")
             ]
@@ -1905,7 +1976,7 @@ mod tests {
         // A blank held id is nothing to re-send.
         assert_eq!(
             refresh_rungs("rungA", "botA", Some("   "), true),
-            vec![Refresh::OriginFresh]
+            vec![Refresh::OriginCached, Refresh::OriginFresh]
         );
     }
 
@@ -1919,6 +1990,7 @@ mod tests {
             refresh_rungs("rungB", "botB", Some("minted-live"), true),
             vec![
                 Refresh::Local("minted-live".into(), "minted_id"),
+                Refresh::OriginCached,
                 Refresh::OriginFresh
             ],
             "the same id must not be sent twice"
@@ -1927,6 +1999,7 @@ mod tests {
             refresh_rungs("rungB", "botB", Some("caller-held"), true),
             vec![
                 Refresh::Local("minted-live".into(), "minted_id"),
+                Refresh::OriginCached,
                 Refresh::OriginFresh,
                 Refresh::Local("caller-held".into(), "caller_id")
             ]

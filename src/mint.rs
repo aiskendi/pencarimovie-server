@@ -138,6 +138,16 @@ fn another_destination_may_work(message: &str) -> bool {
         // window expired and the body ran on one lane).
         || m.contains("user_bot_to_bot_disabled")
         || m.contains("user bot to bot disabled")
+        // The other way a destination is unusable: the relay ACCOUNT itself is gone.
+        // Measured 2026-11-29 on an 8-lane body: 90 refused parts, every one behind
+        // `sendMedia → INPUT_USER_DEACTIVATED (400)` ("local refresh failed - falling
+        // back, reason: send_failed"), while a lane whose send happened to reach a
+        // live peer minted on the first try ("peer: strike9081bot"). Deactivation is a
+        // fact about that destination, so the next one is worth a try — without this
+        // the lane keeps the raw id, every part answers FILE_REFERENCE_EXPIRED, and
+        // the body runs on the two lanes that got lucky.
+        || m.contains("input_user_deactivated")
+        || m.contains("input user deactivated")
 }
 
 fn now_ms() -> i64 {

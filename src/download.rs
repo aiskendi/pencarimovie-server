@@ -33,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::{ReqCtx, is_authenticated};
 use crate::log::log;
-use crate::respond::{json_response, redirect};
+use crate::respond::json_response;
 use crate::resolve::{
     invalidate_resolve_cache, resolve_shortcode, resolve_shortcode_cached,
     resolve_shortcode_concurrent, resolve_shortcode_fresh_from, resolve_shortcode_forced,
@@ -183,14 +183,7 @@ const PREFLIGHT_HARD_CAP_SECS: u64 = 25;
 /// `503 ORIGIN_BUSY` in 46 ms and broke the title. So the download path clears the
 /// gate for a probe and waits out `retry_after` inside this budget, which still
 /// fits under the 25 s pre-flight ceiling (and the PaaS router's 30 s).
-const PREFLIGHT_PATIENT_SECS: u64 = 20;
-
-/// The patience a TRANSPARENT-RETRY request gets (`?retry=1`).
-///
-/// The retry is a new request with its own budgets, so without a shorter window two
-/// waits plus the body can exceed the router limit — measured 2026-11-29: `KIqlHi`
-/// answered at **51.87 s** while PREFLIGHT_HARD_CAP_SECS is 25.
-const PREFLIGHT_PATIENT_RETRY_SECS: u64 = 5;
+const PREFLIGHT_PATIENT_SECS: u64 = 25;
 
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {
@@ -3708,38 +3701,6 @@ async fn body_lane(
     lane_io_for(lane, &short_code, size, &held).await
 }
 
-/// The URL for ONE transparent retry of this download, or `None` when this request
-/// already IS the retry.
-///
-/// Players follow a 307 (method, Range header and body preserved) but treat a 503 as
-/// a terminal stream error, so a retryable origin verdict is handed back as a
-/// redirect to ourselves once. The retried request runs the same patience window and
-/// answers the real 503 if the origin is still busy — the marker caps the loop at one
-/// extra attempt, so a genuinely broken code cannot bounce a player around.
-fn transparent_retry_url(ctx: &ReqCtx) -> Option<String> {
-    if !ctx.qs("retry").trim().is_empty() {
-        return None;
-    }
-    let mut qs = String::new();
-    for (k, v) in &ctx.query {
-        if k == "retry" {
-            continue;
-        }
-        qs.push_str(&percent_encode(k));
-        qs.push('=');
-        qs.push_str(&percent_encode(v));
-        qs.push('&');
-    }
-    qs.push_str("retry=1");
-    // `raw_path` keeps the personalized-link prefix the normalized path strips.
-    let path = if ctx.raw_path.is_empty() {
-        &ctx.path
-    } else {
-        &ctx.raw_path
-    };
-    Some(format!("{}?{}", path, qs))
-}
-
 pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let started = std::time::Instant::now();
     // Public mode is the addon surface: the admin token is no longer embedded in
@@ -4294,15 +4255,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // A dead bot and a genuine "not found" still stop immediately.
         // Budget measured from REQUEST start and never past the pre-flight hard cap.
         // The walkthrough measured a 51.87 s answer because the window used to start
-        // after the resolve AND the transparent retry restarted the whole handler.
-        let patience_secs = if ctx.qs("retry").trim().is_empty() {
-            PREFLIGHT_PATIENT_SECS
-        } else {
-            PREFLIGHT_PATIENT_RETRY_SECS
-        };
+        // after the resolve AND a transparent retry restarted the whole handler.
         let hard = started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
         let patient_until = (std::time::Instant::now()
-            + std::time::Duration::from_secs(patience_secs))
+            + std::time::Duration::from_secs(PREFLIGHT_PATIENT_SECS))
         .min(hard);
         let resolved = loop {
             crate::httpc::wp_clear_origin_down();
@@ -4475,26 +4431,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             );
         }
         let down = crate::httpc::wp_origin_down_secs();
-        // ONE transparent retry before the hard answer, for RETRYABLE verdicts only.
-        // A player follows a 307 and keeps its method and Range header, but it does
-        // NOT retry a 503 — it shows "stream error". The retried request runs the same
-        // patience window and answers the real 503 if the origin is still busy; the
-        // `?retry=1` marker caps the loop at one extra attempt. A code the origin
-        // simply does not have (`down == 0`, no busy) is a verdict, not a delay: it
-        // answers at once instead of bouncing the player through another wait.
-        if (resolve_busy.is_some() || down > 0) {
-            if let Some(target) = transparent_retry_url(ctx) {
-                log(
-                    "handing the player one transparent retry instead of a 503",
-                    &serde_json::json!({
-                        "short_code": short_code,
-                        "retry_after": resolve_busy,
-                        "origin_down_secs": down,
-                    }),
-                );
-                return redirect(&target);
-            }
-        }
+        // NO REDIRECT. A player hands the URL to a native player, and a 3xx on the
+        // stream URL is NOT "retry the same byte range": measured 2026-11-29, three
+        // 307s were handed out and ZERO `?retry=1` requests ever arrived, so the
+        // "second attempt" never happened. Even a client that follows one may drop the
+        // Range header and the byte offset with it. The wait therefore happens in THIS
+        // response, and the answer is the retryable 503 after it.
         if let Some(wait) = resolve_busy {
             record_refusal(
                 ctx,

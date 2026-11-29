@@ -718,6 +718,13 @@ impl TelegramPool {
                 "inflight_total": entry.client_count() * self.inflight
             }),
         );
+        // Same auth key as the previous process: file references it minted are
+        // still readable, so a resolve cached before the restart stays usable.
+        // (`download` asks this before refusing a pre-restart id as stale.)
+        crate::session::mark_session_continuous(&key);
+        if !identity.id.is_empty() && identity.id != key {
+            crate::session::mark_session_continuous(&identity.id);
+        }
         Ok(entry)
     }
 

@@ -1795,6 +1795,13 @@ async fn main() -> anyhow::Result<()> {
     // MEASURED 2026-11-27 on Heroku: `lanes=0:ready` after a restart, so every
     // stream ran single-lane until the dyno was recycled again. Wait for the boot
     // enrolment (bounded) before deciding there is no pool.
+    // A session file on disk means this bot will be RESUMED (same auth key), so a
+    // file reference cached by the PREVIOUS process is still readable. Prime that
+    // before any download runs: the download's cached-id check fires before a lane
+    // is booted, and without this marker it throws a verified id away and pays an
+    // origin re-mint (the ORIGIN_BUSY 503 that looks like "not using the solved
+    // file_id").
+    crate::session::prime_continuous_sessions();
     if crate::credentials::auth_token().is_empty() {
         let _ = crate::credentials::wait_for_enrolment(10).await;
     }

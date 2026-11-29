@@ -3868,7 +3868,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // the only remaining `FILE_REFERENCE_EXPIRED` in the log was `ONtzzQ`,
             // a bare `range:""` request fired immediately after
             // `telegram session resumed`. 18 bodies served, that one failure.
-            let from_this_process = stamped >= boot_at();
+            let from_this_process = stamped >= boot_at()
+                || crate::session::session_is_continuous(if entry_bot.is_empty() {
+                    &eff_bot
+                } else {
+                    &entry_bot
+                });
             // MEASURED 2026-11-07 on the production build, from the live log: 7 of
             // 7 Eclipse plays started from an UNVERIFIED cached id and every one of
             // them died with `FILE_REFERENCE_EXPIRED (400)` before the first byte,

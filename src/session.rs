@@ -66,6 +66,83 @@ pub fn dead_bots() -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Bot ids whose Telegram session this process RESUMED from an existing file.
+///
+/// A `file_reference` is bound to the auth key that minted it. A resume keeps that
+/// key, so a reference minted by the PREVIOUS process stays readable; a fresh
+/// sign-in replaces the key and kills it. `download` used to refuse every id
+/// stamped before this process started, which threw away VERIFIED ids on every
+/// restart and sent the next Play to the origin to re-mint — measured 2026-11-29:
+/// `cached file_id refused as stale {verified_age_s:679}` for a code with 91
+/// holders, followed by `ORIGIN_BUSY` because the origin had to answer instead.
+///
+/// Only the resumed bots are recorded, so a process that logged in fresh (new auth
+/// key, ephemeral storage) keeps the old conservative behaviour.
+fn continuous_sessions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn mark_session_continuous(bot_id: &str) {
+    let id = bot_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = continuous_sessions().lock() {
+        set.insert(id.to_string());
+    }
+}
+
+/// Did this bot's session survive a restart (resumed, same auth key)?
+pub fn session_is_continuous(bot_id: &str) -> bool {
+    let id = bot_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    continuous_sessions()
+        .lock()
+        .map(|set| set.contains(id))
+        .unwrap_or(false)
+}
+
+/// Seed [`session_is_continuous`] from the session files on disk.
+///
+/// A bot whose session file already exists will be RESUMED at boot (same auth key),
+/// so a `file_reference` minted by the previous process is still readable. The
+/// marker must be in place BEFORE the first download decides whether its cached id
+/// is stale: bots are booted LAZILY, and measured 2026-11-29 the decision ran first
+/// — `cached file_id refused as stale {verified_age_s:53}` was printed *before*
+/// `telegram session resumed` — so a 53-second-old verified id was thrown away and
+/// the origin had to re-mint it (the `ORIGIN_BUSY` the operator sees as "it is not
+/// using the already solved file_id").
+pub fn prime_continuous_sessions() {
+    let dir = storage_path("sessions");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut bots = 0usize;
+    for e in entries.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !crate::telegram::has_session_file(&name) {
+            continue;
+        }
+        mark_session_continuous(&name);
+        bots += 1;
+    }
+    if bots > 0 {
+        log(
+            "continuous sessions primed",
+            &serde_json::json!({"bots": bots}),
+        );
+    }
+}
+
 pub fn is_bot_dead(bot_id: &str) -> bool {
     let id = bot_id.trim();
     !id.is_empty() && dead_bots().contains_key(id)

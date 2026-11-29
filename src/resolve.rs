@@ -354,7 +354,19 @@ pub fn dead_bot_result(v: &Value) -> bool {
 /// The origin's two shapes for "this bot can never resolve again": the `410`
 /// status and the `bot_dead` flag in the body.
 fn dead_verdict(v: &Value, status: u16) -> bool {
-    status == 410 || dead_bot_result(v)
+    if dead_bot_result(v) {
+        return true;
+    }
+    if status != 410 {
+        return false;
+    }
+    // 410 is ALSO the origin's "this FILE is gone" verdict: measured 2026-11-29,
+    // `resolve-file` answered `410 File not found for this request - no bot holds a
+    // copy of it any more` for one code, and treating that as a dead-bot verdict
+    // retired FOUR healthy lane bots ("dead bot retired", then `no_session`), so the
+    // next bodies ran on half the lanes. A file nobody holds is a fact about the
+    // file; only the token's own sentence may retire the bot.
+    !not_found_result(v)
 }
 
 /// Remove a dead bot from the pool and log the origin's own reason.

@@ -4677,7 +4677,12 @@ async fn build_streams_from_files(
     scored.sort_by(|a, b| {
         stream_res_rank(&a.3)
             .cmp(&stream_res_rank(&b.3))
-            .then_with(|| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+            // `partial_cmp` + `unwrap_or(Equal)` is NOT a total order: a NaN score
+            // compares Equal to everything, and Rust's sort aborts with
+            // "user-provided comparison function does not correctly implement a
+            // total order" (measured 2026-11-29, twice, building a stream list).
+            // `total_cmp` orders NaN instead of lying about it.
+            .then_with(|| b.0.total_cmp(&a.0))
     });
     // Same title/quality/size means the same upload mirrored under a second
     // short code. Rounding absorbs the few-KB differences seen on re-uploads.

@@ -33,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::{ReqCtx, is_authenticated};
 use crate::log::log;
-use crate::respond::json_response;
+use crate::respond::{json_response, redirect};
 use crate::resolve::{
     invalidate_resolve_cache, resolve_shortcode, resolve_shortcode_cached,
     resolve_shortcode_concurrent, resolve_shortcode_fresh_from, resolve_shortcode_forced,
@@ -3525,6 +3525,12 @@ async fn lane_io_for(
     if bot.is_empty() {
         return None;
     }
+    // A body's lanes are part of serving THIS player, so their mints get the same
+    // treatment as the body's own resolve: probe the origin instead of being
+    // fast-failed by a gate some earlier request armed. Measured 2026-11-29: with the
+    // gate armed, four of six lanes answered `resolve skipped - origin down` and
+    // served 0 bytes for the whole body.
+    crate::httpc::wp_clear_origin_down();
     let entry = match lane.pool.get(&bot).await {
         Some(e) => e,
         None => match lane.pool.boot(&bot, None).await {
@@ -3680,6 +3686,38 @@ async fn body_lane(
         return Some(LaneIo::new(lane, primary_entry, primary_target, primary_bot));
     }
     lane_io_for(lane, &short_code, size, &held).await
+}
+
+/// The URL for ONE transparent retry of this download, or `None` when this request
+/// already IS the retry.
+///
+/// Players follow a 307 (method, Range header and body preserved) but treat a 503 as
+/// a terminal stream error, so a retryable origin verdict is handed back as a
+/// redirect to ourselves once. The retried request runs the same patience window and
+/// answers the real 503 if the origin is still busy — the marker caps the loop at one
+/// extra attempt, so a genuinely broken code cannot bounce a player around.
+fn transparent_retry_url(ctx: &ReqCtx) -> Option<String> {
+    if !ctx.qs("retry").trim().is_empty() {
+        return None;
+    }
+    let mut qs = String::new();
+    for (k, v) in &ctx.query {
+        if k == "retry" {
+            continue;
+        }
+        qs.push_str(&percent_encode(k));
+        qs.push('=');
+        qs.push_str(&percent_encode(v));
+        qs.push('&');
+    }
+    qs.push_str("retry=1");
+    // `raw_path` keeps the personalized-link prefix the normalized path strips.
+    let path = if ctx.raw_path.is_empty() {
+        &ctx.path
+    } else {
+        &ctx.raw_path
+    };
+    Some(format!("{}?{}", path, qs))
 }
 
 pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
@@ -4421,6 +4459,18 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 .header(header::RETRY_AFTER, wait.to_string())
                 .body(Body::from(serde_json::to_vec(&body).unwrap_or_default()))
                 .unwrap_or_else(|_| json_response(503, &body));
+        }
+        // ONE transparent retry before the hard answer. A player follows a 307 and
+        // keeps its method and Range header, but it does NOT retry a 503 - it shows
+        // "stream error". So the retryable busy/unreachable verdicts are handed back
+        // as a redirect to ourselves once (`?retry=1`), which buys another patience
+        // window; the retried request gives the 503 if the origin is still busy.
+        if let Some(target) = transparent_retry_url(ctx) {
+            log(
+                "handing the player one transparent retry instead of a 503",
+                &serde_json::json!({"short_code": short_code, "stage": "ORIGIN_BUSY"}),
+            );
+            return redirect(&target);
         }
         let down = crate::httpc::wp_origin_down_secs();
         let wait = down.max(5);

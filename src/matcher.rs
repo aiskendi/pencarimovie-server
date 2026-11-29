@@ -1993,14 +1993,23 @@ pub fn group_split_parts(files: &mut [FileItem]) -> Vec<usize> {
         .map(|f| extract_split_part_info(&f.title, &f.caption))
         .collect();
     let mut perm: Vec<usize> = (0..files.len()).collect();
-    perm.sort_by(|&a, &b| {
-        let (ai, bi) = (&infos[a], &infos[b]);
-        if ai.is_part && bi.is_part && ai.base_key == bi.base_key && ai.style == bi.style {
-            ai.part_num.cmp(&bi.part_num)
-        } else {
-            std::cmp::Ordering::Equal
+    // A comparator that answers Equal for every UNRELATED pair is not a total order:
+    // with A(part 1), B(part 2) and C unrelated it says A<B, A==C and B==C — a cycle —
+    // and Rust's sort aborts with "user-provided comparison function does not
+    // correctly implement a total order" (measured 2026-11-29, twice, while building
+    // a stream list). Sort by a KEY: the group's first index (so unrelated files keep
+    // their original relative order), then the part number, then the index. Total by
+    // construction, and the intended order is unchanged.
+    let mut group: Vec<usize> = (0..files.len()).collect();
+    let mut first: std::collections::HashMap<(String, u8), usize> =
+        std::collections::HashMap::new();
+    for i in 0..files.len() {
+        if infos[i].is_part {
+            let k = (infos[i].base_key.clone(), infos[i].style);
+            group[i] = *first.entry(k).or_insert(i);
         }
-    });
+    }
+    perm.sort_by_key(|&i| (group[i], infos[i].part_num, i));
     let moved = perm.iter().enumerate().any(|(i, &p)| i != p);
     let mut infos = infos;
     if moved {

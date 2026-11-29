@@ -687,6 +687,13 @@ async fn origin_cached(short_code: &str, bot_id: &str, held: Option<&str>) -> Op
     let params = vec![
         ("short_code".to_string(), short_code.to_string()),
         ("bot_id".to_string(), bot_id.to_string()),
+        // LOOKUP ONLY. Without this the origin runs a full relay when the bridge misses,
+        // which takes longer than this rung's 3s ceiling: the client then aborts its own
+        // request (a 499), retries across fallback hosts, and the first byte lands at
+        // 17.8s. Measured on `k6r8ck`, 2026-11-29. With cache_only the origin answers from
+        // the id a hop already produced, or declines at once so the cold rung runs with a
+        // real budget.
+        ("cache_only".to_string(), "1".to_string()),
     ];
     let (res, status) =
         http_json_h_status_body(&url, &params, "GET", CACHED_ORIGIN_SECS, &[]).await;

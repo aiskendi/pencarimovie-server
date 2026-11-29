@@ -735,6 +735,23 @@ pub fn wp_note_status(status: u16) {
     }
 }
 
+/// Let a caller that MUST produce bytes ignore the gate for one probe.
+///
+/// The gate exists so a dead origin cannot hang every request for the whole ladder.
+/// It must not turn ONE transient timeout into "every play for the next 45 s is a
+/// 503": a player does not retry — it shows "stream error" and stops. The download
+/// path therefore clears the gate and probes, inside its own bounded budget, rather
+/// than failing fast on the strength of an earlier request's timeout.
+pub fn wp_clear_origin_down() {
+    if wp_origin_down_secs() > 0 {
+        WP_DOWN_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+        log(
+            "wp origin gate cleared for a download probe",
+            &serde_json::json!({}),
+        );
+    }
+}
+
 fn note_wp_origin_down() {
     let until = crate::storage::now() + WP_DOWN_SECS;
     WP_DOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);

@@ -174,6 +174,17 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
 const PREFLIGHT_HARD_CAP_SECS: u64 = 25;
 
+/// How long the first byte WAITS for a retryable origin condition instead of
+/// answering the player with a hard 503.
+///
+/// A player does not retry: Stremio/Nuvio get one status and show "stream error".
+/// The origin gate and a busy relay are transient by construction — one slow
+/// resolve armed a 45 s gate, and the next Play for an unrelated code answered
+/// `503 ORIGIN_BUSY` in 46 ms and broke the title. So the download path clears the
+/// gate for a probe and waits out `retry_after` inside this budget, which still
+/// fits under the 25 s pre-flight ceiling (and the PaaS router's 30 s).
+const PREFLIGHT_PATIENT_SECS: u64 = 20;
+
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {
     let a = jstr(v, "file_id_mt");
@@ -4213,7 +4224,80 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // "this bot is dead" instead of "the origin is busy".
     let mut resolve_bot_dead: Option<String> = None;
     if file_id.is_empty() && !short_code.is_empty() {
-        let resolved = resolve_shortcode_concurrent(&short_code, &candidates).await;
+        // SERVING A PLAYER IS WORTH WAITING FOR.
+        //
+        // A player does not retry a 503 — it shows "stream error" and stops. So a
+        // RETRYABLE condition is waited out here, inside a bounded budget, instead
+        // of being handed to the caller as a hard error:
+        //   * the origin-down gate (one transient timeout used to break every Play
+        //     for the next 45 s), cleared so this probe is not fast-failed by it;
+        //   * a busy relay's `retry_after` (the origin is working on exactly this
+        //     code and will answer).
+        // A dead bot and a genuine "not found" still stop immediately.
+        let patient_until = std::time::Instant::now()
+            + std::time::Duration::from_secs(PREFLIGHT_PATIENT_SECS);
+        let resolved = loop {
+            crate::httpc::wp_clear_origin_down();
+            // BOUND each attempt by what is left of the budget. One cold resolve can
+            // take 13 s, and an unbounded attempt would spend the whole wait on a
+            // single call and never get its retry (measured 2026-11-29: the patient
+            // loop logged one wait, then the request still ended 503 although the
+            // next attempt - a second later, outside the budget - served instantly).
+            let remaining = patient_until.saturating_duration_since(std::time::Instant::now());
+            let attempt = match tokio::time::timeout(
+                remaining.max(std::time::Duration::from_secs(1)),
+                resolve_shortcode_concurrent(&short_code, &candidates),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    log(
+                        "resolve exhausted the patience budget - answering busy",
+                        &serde_json::json!({
+                            "short_code": short_code,
+                            "bot_id": bot_id,
+                            "budget_s": PREFLIGHT_PATIENT_SECS,
+                        }),
+                    );
+                    break Value::Null;
+                }
+            };
+            let attempt_id = {
+                let a = jstr(&attempt, "file_id_mt");
+                if a.is_empty() { jstr(&attempt, "file_id") } else { a }
+            };
+            let attempt_msg = jstr(&attempt, "message");
+            let retryable = attempt_id.is_empty()
+                && !crate::resolve::dead_bot_result(&attempt)
+                && !attempt_msg
+                    .to_ascii_lowercase()
+                    .contains("not found for this request");
+            if !retryable {
+                break attempt;
+            }
+            let busy = resolve_busy_wait(&attempt);
+            let now = std::time::Instant::now();
+            if now >= patient_until {
+                break attempt;
+            }
+            let remaining = patient_until
+                .saturating_duration_since(now)
+                .as_secs()
+                .max(1);
+            let wait = busy.unwrap_or(2).clamp(1, remaining as i64);
+            log(
+                "resolve waiting instead of failing a player",
+                &serde_json::json!({
+                    "short_code": short_code,
+                    "bot_id": bot_id,
+                    "retry_after": busy,
+                    "origin_down_secs": crate::httpc::wp_origin_down_secs(),
+                    "wait_s": wait,
+                }),
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
+        };
         let candidate_id = {
             let a = jstr(&resolved, "file_id_mt");
             if a.is_empty() { jstr(&resolved, "file_id") } else { a }

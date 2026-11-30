@@ -122,7 +122,6 @@ fn fresh_first_enabled() -> bool {
         Err(_) => false,
     }
 }
-
 fn cache_key(short_code: &str, bot_id: &str) -> String {
     format!("{}:{}", short_code, bot_id)
 }
@@ -970,7 +969,16 @@ async fn resolve_shortcode_status_inner(
         params.push(("nocache".to_string(), "1".to_string()));
     }
 
-    let (mut res, mut status) = http_json_h_status_body(&url, &params, "GET", 6, &[]).await;
+    // THE FIRST COLD CALL GETS LONGER THAN THE RELAY (2026-11-30).
+    //
+    // This was 6 s. A cold code's relay completes in ~13 s, so the 6 s answer was
+    // always "no id yet": the client discarded a call that was about to succeed,
+    // then spent the retry ladder re-asking, and the first byte landed at 26 s on
+    // every cold tap measured today. Waiting once, long enough to collect the
+    // answer the relay is already producing, is the difference between 26 s and
+    // the relay's own duration. The 45 s origin-down breaker still protects the
+    // requests that come AFTER this one.
+    let (mut res, mut status) = http_json_h_status_body(&url, &params, "GET", 14, &[]).await;
     if has_id(&res) {
         res = mint_adopt(short_code, &bot, res, bypass_cache).await;
         save_resolve_cache(short_code, &bot, &res);
@@ -999,32 +1007,28 @@ async fn resolve_shortcode_status_inner(
         return origin_unreachable_result();
     }
     // An origin 5xx (or a request that never completed) is NOT a miss: the relay
-    // is still running and the origin advertised `retry_after: 5`. Wait that out
-    // once before the fast ladder, or a busy origin looks like a dead track.
+    // is still running.
     //
-    // 2026-11-25: was a flat 5 s. The origin's own `retry_after` is what should be
-    // honoured, and its cold resolve now answers in ~2.96 s (stored miss -> single
-    // handover) — so 5 s of blind sleep ran longer than the work it was waiting
-    // for. Use the advertised value when present, capped, else a short default.
-    if status >= 500 || status == 0 {
-        let advertised = res
-            .get("retry_after")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let wait_ms = if advertised > 0 {
-            (advertised * 1000).min(3_000)
-        } else {
-            1_500
-        };
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        let (r2, s2) = http_json_h_status_body(&url, &params, "GET", 6, &[]).await;
-        res = r2;
-        status = s2;
-        if has_id(&res) {
-            res = mint_adopt(short_code, &bot, res, bypass_cache).await;
-            save_resolve_cache(short_code, &bot, &res);
-            return (res, status);
-        }
+    // 2026-11-30: NO SLEEP HERE. This used to sleep on the origin's `retry_after`
+    // (flat 5 s, later min(advertised, 3 s)) and then re-ask the SAME plain URL with
+    // the SAME 6 s ceiling. That was a hard block in a path that must not block:
+    //
+    //   - it cost 3 s on every cold tap for a relay that takes 10-15 s anyway, so
+    //     it could never outlast the work it was waiting for;
+    //   - the call it guarded asked the identical question, so the wait bought
+    //     nothing the next rung does not;
+    //   - the origin's answer is not a verdict either — a busy origin is exactly
+    //     what the `fresh=1` ladder below is for, and that rung MINTS and answers
+    //     in the same call.
+    //
+    // Go straight to the ladder. A flooded PAIR is handled where it belongs — by
+    // the per-(sender, chat) flood mark, which fails that pair fast instead of
+    // making the whole bot wait.
+    if !has_id(&res) && (status >= 500 || status == 0) && !not_found_result(&res) {
+        log(
+            "origin busy - going straight to the fresh ladder (no sleep)",
+            &serde_json::json!({"short_code": short_code, "bot_id": bot, "status": status}),
+        );
     }
     // A refusing origin is worth remembering: the prefetchers must not pile on.
     if note_resolve_rate_limit(&res.to_string()) {
@@ -1187,7 +1191,7 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
 /// endpoint never relays inline, it stores the code in `tgfile_prewarm_pending_{bot}`
 /// (cap 40, newest-first) and lets `tgfile_messageids_drain` do the send at its own
 /// rate. Such a code is **not** missing and must never be retried inline.
-fn is_pending_row(v: &Value) -> bool {
+pub(crate) fn is_pending_row(v: &Value) -> bool {
     let m = v
         .get("message")
         .and_then(|x| x.as_str())
@@ -1514,15 +1518,6 @@ pub fn lane_warm_code_cap() -> usize {
         .min(PREWARM_HARD_CAP)
 }
 
-/// Gap between lane-warm resolves. The origin relay is per bot and the box runs
-/// hot; firing six lanes at one code simultaneously is what turns a warm pass
-/// into a burst of `503 Server busy resolving file`.
-fn lane_warm_gap_ms() -> u64 {
-    crate::storage::env("PM_LANE_WARM_GAP_MS")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(250)
-}
-
 /// Every bot a body could be served by right now: the primary first, then each
 /// lane whose bot has a session. Deduped, so a single-lane install yields just
 /// the primary and the pass is the identity.
@@ -1548,8 +1543,15 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
 
 /// Give every LANE bot its own row for the first codes of a list.
 ///
-/// Returns `(lanes_warmed, resolves_sent)`. Skips the primary (the caller already
+/// Returns `(lanes_warmed, codes_resolved)`. Skips the primary (the caller already
 /// warmed it) and any code this process already holds a full resolve for.
+///
+/// ONE batch request per lane, not one `/resolve-file` relay per (code, lane).
+/// The relay form was measured at 15 s per code with a 250 ms gap between them,
+/// so seven lanes × three codes was ~a minute of origin relays contending with
+/// live streams for the same per-bot lock. `/resolve-files` answers the rows the
+/// lane already has and parks the rest in the origin's own paced queue, which is
+/// exactly the work this pass wants — and it costs a request, not a send.
 pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     let cap = lane_warm_code_cap();
     if cap == 0 {
@@ -1569,7 +1571,7 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
         return (0, 0);
     }
     let mut lanes = 0usize;
-    let mut sent = 0usize;
+    let mut warmed = 0usize;
     for bot in targets.iter().skip(1) {
         let missing: Vec<String> = wanted
             .iter()
@@ -1582,39 +1584,31 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
         if missing.is_empty() {
             continue;
         }
-        lanes += 1;
-        for code in missing {
-            // A viewer pressing Play outranks a speculative warm-up: the pass is
-            // minutes of origin work at this size, and the origin relay is the same
-            // budget the stream needs. Measured 2026-11-28: a Play that landed
-            // mid-pass waited 9.1 s for its first byte.
-            if crate::download::active_streams() > 0 {
-                log(
-                    "lane warm-up abandoned - a stream started",
-                    &serde_json::json!({"bot_id": bot, "lanes_done": lanes}),
-                );
-                return (lanes, sent);
-            }
-            tokio::time::sleep(Duration::from_millis(lane_warm_gap_ms())).await;
-            // `resolve_shortcode` is the byte-path resolve: it reads the origin's
-            // stored row for this bot, or makes the origin mint one. Either way
-            // the row exists afterwards, which is the point of the pass.
-            let res = tokio::time::timeout(
-                Duration::from_secs(15),
-                resolve_shortcode(&code, bot, false),
-            )
-            .await;
-            match res {
-                Ok(v) if has_id(&v) => sent += 1,
-                Ok(_) => {}
-                Err(_) => log(
-                    "lane warm resolve timed out",
-                    &serde_json::json!({"bot_id": bot, "short_code": code}),
-                ),
-            }
+        // A viewer pressing Play outranks a speculative warm-up: the origin relay
+        // is the same budget the stream needs (measured 2026-11-28: a Play that
+        // landed mid-pass waited 9.1 s for its first byte).
+        if crate::download::active_streams() > 0 {
+            log(
+                "lane warm-up abandoned - a stream started",
+                &serde_json::json!({"bot_id": bot, "lanes_done": lanes}),
+            );
+            return (lanes, warmed);
         }
+        lanes += 1;
+        let res = warmup_resolve_batch(&missing, bot).await;
+        warmed += res.resolved;
+        log(
+            "lane warm batch",
+            &serde_json::json!({
+                "bot_id": bot,
+                "codes": missing.len(),
+                "resolved": res.resolved,
+                "queued": res.pending,
+                "unknown": res.unknown,
+            }),
+        );
     }
-    (lanes, sent)
+    (lanes, warmed)
 }
 
 /// `fd_prewarm_streams_batch()` (backend.php:3701) and the Kotlin twin.
@@ -1690,19 +1684,21 @@ pub fn prewarm_streams_batch_limited(
     // per bot). Truncating to 12 meant a 285-row list seeded at most 12 codes into
     // that queue and left 273 permanently cold, while the pass itself was what
     // fell through to the expensive `/resolve-file` relay. The per-REQUEST bound
-    // that actually matters lives in `chunk_codes()` ([`BATCH_CHUNK`] = 50, the
-    // origin's own hard cap); here the whole pass is bounded by
-    // [`PREWARM_HARD_CAP`], and `limit` is only honoured as that soft ceiling.
+    // that actually matters lives in `chunk_codes()` ([`BATCH_CHUNK`] = 50); the
+    // SIZE cap is gone (2026-11-30) — a 100-row film list carries 216 codes
+    // (joined/split rows hold several each), and truncating the pass to 40 threw
+    // 176 of them away before the origin ever saw them.
+    //
+    // `limit` stays a no-op: the pass is bounded by the origin's queue, not here.
     let _ = limit;
     let before = missing.len();
-    if missing.len() > PREWARM_HARD_CAP {
+    if before > 100 {
+        // Informational only — nothing is dropped. Keeps the "why is this request
+        // taking 2 s" question answerable from one log line.
         log(
-            "prewarm capped to the first codes of a very large list",
-            &serde_json::json!({
-                "context": context, "missing": before, "cap": PREWARM_HARD_CAP,
-            }),
+            "prewarm is sending a very large pass",
+            &serde_json::json!({"context": context, "missing": before}),
         );
-        missing.truncate(PREWARM_HARD_CAP);
     }
     if resolve_cooldown_remaining_sec() > 0 {
         log(
@@ -1772,14 +1768,14 @@ pub fn prewarm_streams_batch_limited(
         let targets = lane_warm_targets(&effective);
         if targets.len() > 1 {
             let t0 = std::time::Instant::now();
-            let (lanes, resolves) = warm_lane_bots(&all_codes, &effective).await;
+            let (lanes, resolved) = warm_lane_bots(&all_codes, &effective).await;
             log(
                 "prewarm spread over lane bots",
                 &serde_json::json!({
                     "context": ctx_label,
                     "lane_bots": targets.len() - 1,
                     "lanes_warmed": lanes,
-                    "resolves": resolves,
+                    "resolved": resolved,
                     "ms": t0.elapsed().as_millis() as u64,
                 }),
             );
@@ -1798,9 +1794,18 @@ pub struct WarmupResult {
     /// caller turns into a `resolve_miss` suppression) is what kept the row a
     /// viewer was about to tap cold.
     pub pending: usize,
+    /// Codes the origin said NOTHING about: a dropped chunk, a truncated list, or
+    /// a request it never answered (504 at the gate's ceiling).
+    ///
+    /// This used to be counted as `pending`, which is how a 20 s timeout with
+    /// **zero** work done came back looking like "10 codes queued at the origin".
+    /// It is neither queued nor absent, so it gets its own count and stays
+    /// retryable.
+    pub unknown: usize,
     pub failed: usize,
     pub failed_codes: Vec<String>,
     pub pending_codes: Vec<String>,
+    pub unknown_codes: Vec<String>,
     pub results: HashMap<String, Value>,
     pub bot_id: String,
 }
@@ -1825,15 +1830,16 @@ pub async fn warmup_resolve_batch(short_codes: &[String], bot_id: &str) -> Warmu
     let mut resolved = 0usize;
     let mut failed_codes: Vec<String> = Vec::new();
     let mut pending_codes: Vec<String> = Vec::new();
+    let mut unknown_codes: Vec<String> = Vec::new();
     for code in &unique {
         match results.get(code) {
             Some(row) if has_id(row) => resolved += 1,
             Some(row) if is_pending_row(row) => pending_codes.push(code.clone()),
             // No row at all = the origin did not speak about this code (dropped
-            // chunk / truncated list). That is "unknown", not "absent" — do not
-            // suppress it, the next pass will ask again.
-            None => pending_codes.push(code.clone()),
-            _ => failed_codes.push(code.clone()),
+            // chunk / truncated list / 504). That is "unknown", not "absent" — do
+            // not suppress it, the next pass will ask again.
+            None => unknown_codes.push(code.clone()),
+            Some(_) => failed_codes.push(code.clone()),
         }
     }
     log(
@@ -1842,6 +1848,7 @@ pub async fn warmup_resolve_batch(short_codes: &[String], bot_id: &str) -> Warmu
             "total": unique.len(),
             "resolved": resolved,
             "queued": pending_codes.len(),
+            "unknown": unknown_codes.len(),
             "failed": failed_codes.len(),
             "bot_id": effective
         }),
@@ -1850,9 +1857,11 @@ pub async fn warmup_resolve_batch(short_codes: &[String], bot_id: &str) -> Warmu
         total: unique.len(),
         resolved,
         pending: pending_codes.len(),
+        unknown: unknown_codes.len(),
         failed: failed_codes.len(),
         failed_codes,
         pending_codes,
+        unknown_codes,
         results,
         bot_id: effective,
     }

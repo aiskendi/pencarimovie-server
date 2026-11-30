@@ -47,7 +47,7 @@ const MINT_TTL_MS: i64 = 300_000;
 /// The resolve ladder is bounded by `resolve::RESOLVE_BUDGET` (20 s) and the
 /// router kills a request at 30 s (Heroku `H12`), so this has to fit in the gap:
 /// 6 s leaves 4 s of headroom even on the worst ladder. A measured mint is ~0.3 s.
-const MINT_TIMEOUT: Duration = Duration::from_secs(6);
+const MINT_TIMEOUT: Duration = Duration::from_secs(14);   // 6 -> 14: a cold import into a new session needs longer than 6 s, and cutting it off made the client retry and pay twice
 
 /// How long the peer list from `GET /userbots` is reused. The pool is the
 /// operator's config, not per-request state, and a fetch is a signed origin call.
@@ -588,7 +588,7 @@ fn cached(short_code: &str, bot_id: &str) -> Option<String> {
     }
 }
 
-fn remember(short_code: &str, bot_id: &str, file_id: &str) {
+pub(crate) fn remember(short_code: &str, bot_id: &str, file_id: &str) {
     let Ok(mut g) = minted().lock() else {
         return;
     };
@@ -655,7 +655,10 @@ pub async fn resend(
     if source.is_empty() {
         return None;
     }
-    match tokio::time::timeout(MINT_TIMEOUT, mint(bot_id, source)).await {
+    let pm_send_t0 = std::time::Instant::now();
+    let pm_resend = tokio::time::timeout(MINT_TIMEOUT, mint(bot_id, source)).await;
+    log("sendMedia duration", &serde_json::json!({"short_code": short_code, "bot_id": bot_id, "source": source_label, "ms": pm_send_t0.elapsed().as_millis() as u64, "ok": pm_resend.is_ok()}));
+    match pm_resend {
         Ok(Ok(minted)) => {
             remember(short_code, bot_id, &minted.file_id);
             report(short_code, bot_id, &minted.file_id);

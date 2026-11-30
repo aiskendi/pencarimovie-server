@@ -2295,6 +2295,21 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
                 }
             }
             let tracks = rank_for_tier(local_artwork(&ctx.base_url, rows), &ctx.qs("quality"));
+            // Warm the codes the viewer is about to tap. Without this every first
+            // tap on a result is a cold `/resolve-file` relay — the 12 s ladder,
+            // and often a 45 s breaker arm (measured 2026-11-30). The batch lane
+            // queues the miss in the origin's own paced drain, so a tap a few
+            // seconds later finds a stored row instead of a relay.
+            {
+                let codes: Vec<String> = tracks
+                    .iter()
+                    .map(|t| str_at(t, "id"))
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if !codes.is_empty() {
+                    crate::resolve::prewarm_streams_batch(codes, &get_bot_id(), "music");
+                }
+            }
             // Aggregations come from the SAME answered rows, so a search result
             // and the Artists/Albums rows can never disagree about a name.
             let artists = crate::music_addon::search_artists(&tracks, 20);
@@ -2472,6 +2487,10 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
                     // never retries them inline and never suppresses them.
                     "queued": result.pending,
                     "queued_codes": result.pending_codes,
+                    // No answer at all (dropped chunk / 504). Never merged into
+                    // `queued`: see /api/warmup-resolve.
+                    "unknown": result.unknown,
+                    "unknown_codes": result.unknown_codes,
                     "failed": result.failed,
                     "failed_codes": result.failed_codes,
                     "results": result.results,
@@ -2545,8 +2564,31 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
 
     if p == "/api/warmup-resolve" && (m == "GET" || m == "POST") {
         let mut codes: Vec<String> = Vec::new();
+        let input: Value = if m == "POST" {
+            serde_json::from_str(&body_text).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        // `bot_id` from the BODY as well as the query string.
+        //
+        // It used to be `ctx.qs("bot_id")` only, while `short_codes` came from the
+        // JSON body — so a POST `{"short_codes":[…],"bot_id":"8756257368"}` silently
+        // ran as the PRIMARY bot. Measured 2026-11-30: three "different lane" calls
+        // all warmed 8941521749 and returned identical counts, which is what a
+        // multi-lane warm must never do.
+        let bot_param = {
+            let q = ctx.qs("bot_id");
+            if q.trim().is_empty() {
+                match input.get("bot_id") {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                }
+            } else {
+                q.trim().to_string()
+            }
+        };
         if m == "POST" {
-            let input: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
             let raw = input.get("short_codes").or_else(|| input.get("query"));
             match raw {
                 Some(Value::Array(list)) => {
@@ -2569,7 +2611,7 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let result = warmup_resolve_batch(&codes, &ctx.qs("bot_id")).await;
+        let result = warmup_resolve_batch(&codes, &bot_param).await;
         return json_response(
             200,
             &serde_json::json!({
@@ -2578,6 +2620,11 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
                 "resolved": result.resolved,
                 "queued": result.pending,
                 "queued_codes": result.pending_codes,
+                // The origin said NOTHING about these codes (dropped chunk, 504,
+                // truncated list). That is "unknown", not "queued" — reporting it
+                // as queued is how a 20 s timeout looked like a success.
+                "unknown": result.unknown,
+                "unknown_codes": result.unknown_codes,
                 "failed": result.failed,
                 "failed_codes": result.failed_codes,
                 "results": result.results,
@@ -4785,6 +4832,33 @@ async fn build_streams_from_files(
         }
     }
     grouped.extend(singles);
+    // JOINED / SPLIT SIBLINGS: a row's own code is only the FIRST part.
+    //
+    // Two shapes both resolve every part at Play time: byte-split joins
+    // (`5SaGVX`, 3 mkv parts) and stored-ZIP volumes (`a8e80I`, 8 `.zip.001`
+    // volumes). An unwarmed sibling is a 12-25 s `/resolve-file` ladder that ends
+    // in 503 ("could not resolve part 3xEtwz") or 415 ("ZIP probe failed"). The
+    // prewarm used to send one code per row, so those parts were never warmed.
+    //
+    // `joinable_groups()` only covers the byte-split shape, so match on the same
+    // (clean_base, split_style) predicate the list already uses to consume join
+    // members — that covers both.
+    for (idx, _) in kept.iter() {
+        let base = items[*idx].clean_base.to_lowercase();
+        let style = items[*idx].split_style;
+        for (i, item) in items.iter().enumerate() {
+            if item.is_split_part
+                && item.split_style == style
+                && item.clean_base.to_lowercase() == base
+            {
+                if let Some(code) = matched.get(i).map(|m| m.short_code.clone()) {
+                    if !code.is_empty() {
+                        grouped.insert(0, code);
+                    }
+                }
+            }
+        }
+    }
     crate::resolve::prewarm_streams_batch(grouped, &get_bot_id(), "stream");
     // Upstream items go AFTER ours (backend.php:18124) — a local file is always
     // the better source, and the sponsor is still prepended by
@@ -9161,6 +9235,61 @@ pub(crate) async fn resolve_stream_target(short_code: &str) -> (Value, u16) {
     last
 }
 
+/// What the cheap rung learned about one track.
+enum CheapResolve {
+    /// A stored row this bot can use, with an id AND a name.
+    Hit(Value),
+    /// The origin parked the code in its own paced queue. A relay now would fight
+    /// that drain for the same per-bot lock — the batch path's own rule — so the
+    /// caller answers `503 + Retry-After` instead of paying the ladder.
+    Queued,
+    /// Nothing usable: absent, or an answer we cannot build a payload from.
+    Miss,
+}
+
+/// The cheap rung for one track: the local cache, then `/resolve-files`.
+///
+/// The row must carry BOTH an id and a name, because the stream payload derives the
+/// URL extension from the name — a nameless row is exactly what used to fall
+/// through to the relay ladder.
+async fn music_cheap_resolve(code: &str, bot_id: &str) -> CheapResolve {
+    fn row_name(v: &Value) -> String {
+        let t = jstr(v, "title");
+        if t.is_empty() { jstr(v, "file_name") } else { t }
+    }
+    fn row_id(v: &Value) -> String {
+        let a = jstr(v, "file_id_mt");
+        if a.is_empty() { jstr(v, "file_id") } else { a }
+    }
+    if !bot_id.is_empty() {
+        if let Some(row) = crate::resolve::resolve_shortcode_cached(code, bot_id) {
+            if !row_id(&row).is_empty() && !row_name(&row).is_empty() {
+                return CheapResolve::Hit(row);
+            }
+        }
+    }
+    // 3 s: a warm batch answers in 0.2–0.6 s, and a tap must not sit here while the
+    // ladder still owns its own 12 s budget.
+    let Ok(quick) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::resolve::warmup_resolve_batch(&[code.to_string()], bot_id),
+    )
+    .await
+    else {
+        return CheapResolve::Miss;
+    };
+    let Some(row) = quick.results.get(code).cloned() else {
+        return CheapResolve::Miss;
+    };
+    if !row_id(&row).is_empty() && !row_name(&row).is_empty() {
+        return CheapResolve::Hit(row);
+    }
+    if crate::resolve::is_pending_row(&row) {
+        return CheapResolve::Queued;
+    }
+    CheapResolve::Miss
+}
+
 /// A resolved music stream, split so the Eclipse object answer and the Stremio
 /// stream row share ONE resolve.
 struct MusicStream {
@@ -9212,7 +9341,39 @@ async fn music_stream_payload(ctx: &ReqCtx, short_code: &str) -> Result<MusicStr
     //
     // AND THE BOT LADDER IS THE SHARED ONE — see [`resolve_stream_target`] for why
     // a single pinned bot was the difference between music and video.
-    let (resolved, resolve_status) = resolve_stream_target(&code).await;
+    //
+    // BUT THE LADDER IS THE EXPENSIVE RUNG. It is `/resolve-file` per bot, i.e. a
+    // relay. MEASURED 2026-11-30: one track tap went straight there, the first bot
+    // timed out at 6 s, the fallback host at another 6 s, and the install's circuit
+    // breaker armed for 45 s — a single cold song took the whole origin away. The
+    // batch endpoint answers the row THIS bot already holds in ~200 ms, never
+    // relays, and says so when it has parked the code in its own queue.
+    let (resolved, resolve_status) = match music_cheap_resolve(&code, &bot).await {
+        CheapResolve::Hit(row) => (row, 200u16),
+        CheapResolve::Queued => {
+            // The origin's drain is already fetching this track. A relay here is
+            // the exact storm the batch path refuses to start (it would fight that
+            // drain for the same per-bot lock), and it costs the viewer 12 s before
+            // the same 503. Answer in ~0.5 s and let the player retry.
+            log(
+                "eclipse stream: queued at the origin, not relaying",
+                &serde_json::json!({"short_code": code, "bot_id": bot}),
+            );
+            let mut resp = json_response(
+                503,
+                &serde_json::json!({
+                    "error": "Track is being prepared",
+                    "message": "The origin queued this track. Retry in a few seconds.",
+                }),
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+            return Err(resp);
+        }
+        CheapResolve::Miss => resolve_stream_target(&code).await,
+    };
     let file_name = {
         let t = jstr(&resolved, "title");
         if t.is_empty() {

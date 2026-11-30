@@ -172,7 +172,7 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// Keeping the ceiling under 30 s means the handler always gets to answer with the
 /// retryable 503 instead. The same bound is what
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
-const PREFLIGHT_HARD_CAP_SECS: u64 = 25;
+const PREFLIGHT_HARD_CAP_SECS: u64 = 8;    // 5 s left ~40% of cold taps answering 503 at the cap; 8 s covers the observed 2.7-4.0 s preflight with margin, without the old 14 s tax
 
 /// How long the first byte WAITS for a retryable origin condition instead of
 /// answering the player with a hard 503.
@@ -183,7 +183,7 @@ const PREFLIGHT_HARD_CAP_SECS: u64 = 25;
 /// `503 ORIGIN_BUSY` in 46 ms and broke the title. So the download path clears the
 /// gate for a probe and waits out `retry_after` inside this budget, which still
 /// fits under the 25 s pre-flight ceiling (and the PaaS router's 30 s).
-const PREFLIGHT_PATIENT_SECS: u64 = 25;
+const PREFLIGHT_PATIENT_SECS: u64 = 8;
 
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {
@@ -2037,6 +2037,26 @@ async fn ensure_split_target(
     let mut res = resolve_shortcode_cached(code, bot_id).unwrap_or(Value::Null);
     let mut id = id_of(&res);
     if id.is_empty() {
+        // Cheap rung first: `/resolve-files` answers a stored row for THIS bot in
+        // ~200 ms and never relays. The list prewarm warms the sibling parts, so a
+        // tap should not need the ladder at all — and when the origin has the row
+        // but this process does not, the ladder was pure waste (measured 12.5 s on
+        // one part before this).
+        let cheap = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::resolve::warmup_resolve_batch(std::slice::from_ref(code), bot_id),
+        )
+        .await;
+        if let Ok(w) = cheap {
+            if let Some(row) = w.results.get(code) {
+                if !id_of(row).is_empty() {
+                    res = row.clone();
+                    id = id_of(&res);
+                }
+            }
+        }
+    }
+    if id.is_empty() {
         res = resolve_shortcode(code, bot_id, false).await;
         id = id_of(&res);
     }
@@ -3462,25 +3482,85 @@ async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<Strin
 /// An empty answer means "ask again" (`lane_io_for` retries) — never that the lane
 /// is unusable.
 async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
+    // STAGE TIMING (2026-11-30): cold first touch sits at ~26.6 s no matter what
+    // else changes, which is the shape of a fixed sequence of 6 s timeouts. These
+    // four lines say which rung owns the time instead of guessing again.
+    let pm_t0 = std::time::Instant::now();
     if let Some(id) = crate::mint::live(short_code, bot) {
         // Warmest possible: an id this bot already minted in this process.
+        log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
         return id;
     }
-    let stored = origin_lane_id(short_code, bot, held, false).await;
-    if !stored.is_empty() {
-        return stored;
+    // THE TWO ORIGIN RUNGS RUN CONCURRENTLY (2026-11-30).
+    //
+    // Measured on a cold code: `stored` spent 8 016 ms and answered nothing, then
+    // `forced` spent another 13.6 s on top of it - 21.7 s of sequential waiting for
+    // two independent questions to the same origin. They do not depend on each
+    // other: the stored row is a read and the forced mint is a write. Asking both
+    // at once costs the slower one (~13.6 s) instead of the sum, and the stored
+    // answer still wins when it exists.
+    // A STORED ROW IS A FAST READ; A MISS MUST NOT COST 8 s (2026-11-30).
+    //
+    // `origin_lane_id(plain)` carries an 8 s timeout and, on a miss, makes a SECOND
+    // origin call (fresh_from) inside that same budget. On a cold code that is 8 s
+    // spent to learn "there is no row" — measured 8 016 ms, got=false — before the
+    // forced rung has even been looked at. Two seconds is generous for a cache read;
+    // if it misses, the forced mint (which runs concurrently) owns the wait.
+    // FIRST USABLE ANSWER WINS, NOT THE SLOWER ONE (2026-11-30).
+    //
+    // This was `tokio::join!`, which waits for BOTH rungs: a stored row that
+    // FIRST USABLE ORIGIN ANSWER WINS (2026-11-30).
+    //
+    // Sequential, these two cost 8 016 ms + 13.6 s = 21.7 s on a cold code, and the
+    // join! that replaced them made every WARM lane wait ~6 s for a mint it never
+    // needed (measured: stored=true, ms=6097). The rungs own their strings so they
+    // can be boxed into one FuturesUnordered: the first non-empty id returns and the
+    // loser is dropped.
+    type PmRung = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
+    let mut pm_rungs: futures_util::stream::FuturesUnordered<PmRung> =
+        futures_util::stream::FuturesUnordered::new();
+    {
+        let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
+        pm_rungs.push(Box::pin(async move {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(700),   // a stored row answers in 250-320 ms; waiting 2 s for a miss cost ~1.3 s per cold tap
+                origin_lane_id(&sc, &b, &h, false),
+            )
+            .await
+            {
+                Ok(v) if !v.is_empty() => Some(v),
+                Ok(_) => None,
+                Err(_) => {
+                    log("mint_lane stored short-budget miss", &serde_json::json!({"bot_id": b, "short_code": sc}));
+                    None
+                }
+            }
+        }));
     }
-    if let Some(id) = forced_mint_id(short_code, bot, held).await {
-        return id;
+    {
+        let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
+        pm_rungs.push(Box::pin(async move { forced_mint_id(&sc, &b, &h).await }));
     }
-    // No origin answer (busy): the body's own id is the only source left.
-    crate::mint::resend(short_code, bot, held, "lane")
-        .await
-        .unwrap_or_default()
+    while let Some(next) = futures_util::StreamExt::next(&mut pm_rungs).await {
+        if let Some(id) = next {
+            if !id.is_empty() {
+                // CACHE THE ID WE JUST PAID FOR (2026-11-30). A pre-flight that then
+                // fails with FILE_REFERENCE_EXPIRED answers a retryable 503; without
+                // this, the retry paid the origin mint a second time (13.9 s again).
+                // With it, the retry hits `mint::live()` in microseconds.
+                crate::mint::remember(short_code, bot, &id);
+                log("mint_lane first-usable", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
+                return id;
+            }
+        }
+    }
+    // LAST RUNG: one local send with the body's own id. Without it a cold code
+    // answered 503 at 14.0 s instead of 206: the origin had not minted, so this is
+    // the only remaining source. 6 s is a better price than no first byte.
+    let last = crate::mint::resend(short_code, bot, held, "lane").await;
+    log("mint_lane resend", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64, "got": last.is_some()}));
+    last.unwrap_or_default()
 }
-
-/// One lane's file id for a MID-BODY refresh: never the cached `live` id (that is
-/// the reference that just died), always a `force=1&nocache=1` answer, and a busy
 /// origin is retried rather than allowed to fail the part.
 ///
 /// The force answer is tried DIRECTLY first; a 400 on it means this session cannot
@@ -3657,20 +3737,20 @@ async fn lane_io_for(
                     );
                     break;
                 }
-                match crate::mint::resend(short_code, &bot, &current_id, "lane_direct").await {
-                    Some(again) => match crate::telegram::prepare_file_target(&again, size) {
-                        Ok(t) => {
-                            target = t;
-                            current_id = again;
-                            log(
-                                "lane converted its direct id with one send",
-                                &serde_json::json!({"api_id": lane.api_id, "bot_id": bot}),
-                            );
-                        }
-                        Err(_) => break,
-                    },
-                    None => break,
-                }
+                // DO NOT BLOCK THE FIRST BYTE ON A MINT (2026-11-30).
+                //
+                // This awaited mint::resend() - a real sendMedia capped at 6 s -
+                // for every lane before the body could start. On a cold code every
+                // lane paid it, in waves, and the first byte landed at 26-27 s
+                // (log: "local refresh timed out ... source=lane_direct timeout_secs=6"
+                // from the same bots four times over). The body already has a
+                // mid-body refresh path (CHANGE 1, `refreshed_id`) that heals a dead
+                // reference on the first failed part, so the mint belongs there.
+                log(
+                    "lane reference stale - keeping it in the body to heal (no mint before first byte)",
+                    &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "error": e.message}),
+                );
+                break;
             }
         }
     }
@@ -4667,6 +4747,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             "short_code": short_code,
             "pool_size": candidates.len(),
             "range": ctx.hdr("range"),
+            // The whole pre-flight, request -> first byte. This interval had no line of
+            // its own, which is why five fixes in a row moved the cold total by zero.
+            "preflight_ms": started.elapsed().as_millis() as u64,
         }),
     );
 
@@ -5514,6 +5597,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let bot_for_task = bot_id.clone();
     let file_size_for_task = file_size;
     let persist_id = file_id.clone();
+    // HAND THE PRE-FLIGHT ID TO THE LANES (2026-11-30): the first lane otherwise
+    // re-mints what the pre-flight just obtained, which is the second ~13.5 s.
+    if !persist_id.is_empty() {
+        crate::mint::remember(&short_code, &bot_for_task, &persist_id);
+    }
     // `?lane=<api_id>` pins this response to ONE lane.
     //
     // It exists so one lane can be measured inside a multi-lane process — the
@@ -5739,12 +5827,37 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         }
                     }
                 });
-                body_lanes = futures_util::future::join_all(futures)
-                    .await
-                    .into_iter()
-                    .flatten()
-                    .map(std::sync::Arc::new)
-                    .collect();
+                // START THE BODY ON THE FIRST LANES THAT MINT — do not wait for all.
+                //
+                // This was `join_all(futures)`, i.e. the first byte waited for the
+                // SLOWEST lane, each capped at 6 s. Measured 2026-11-30 on a fresh
+                // short code: 8 lanes, every one logging
+                // `local refresh timed out … source=lane_direct timeout_secs=6`,
+                // first byte 17.3–18.0 s; the same code's second Play 0.34–0.52 s.
+                // A lane that has not minted cannot serve a part, so waiting for it
+                // buys nothing at the start — it only delays the first byte. Take
+                // what is ready inside a short grace (a warm body's lanes all land in
+                // 300-600 ms, so nothing is lost there) and start.
+                const LANE_MINT_GRACE_MS: u64 = 2_500;
+                let lane_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(LANE_MINT_GRACE_MS);
+                let mut set = futures_util::stream::FuturesUnordered::new();
+                for f in futures {
+                    set.push(f);
+                }
+                body_lanes = Vec::new();
+                loop {
+                    let left = lane_deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(left, set.next()).await {
+                        Ok(Some(Some(io))) => body_lanes.push(std::sync::Arc::new(io)),
+                        Ok(Some(None)) => {}
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
                 if body_lanes.len() > 1 {
                     log(
                         "download stream using api_id lanes",

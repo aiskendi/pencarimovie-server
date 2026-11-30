@@ -40,6 +40,16 @@ pub fn fallback_url(url: &str) -> Option<String> {
     None
 }
 
+/// Does this failure look like a middlebox ate the connection?
+///
+/// This drives the DPI fallback to `telegra.my`, which exists for ONE case: the
+/// user's ISP has BLOCKED the origin, where the signature is a reset / eaten TLS
+/// handshake / refused connect. A TIMEOUT is not that signature — it is the origin
+/// being slow (a cold relay takes 10-15 s against our 6 s cap), and sending it to
+/// the fallback doubled the wait and put normal traffic on a host that was never
+/// meant to carry it. Measured 2026-11-30, on every cold tap:
+/// `error sending request for url (https://telegra.my/…): operation timed out`.
+/// A slow origin is retried on the SAME host by the retry budget instead.
 pub fn is_connection_reset(message: &str) -> bool {
     let s = message.to_ascii_lowercase();
     s.contains("econnreset")
@@ -61,12 +71,6 @@ pub fn is_connection_reset(message: &str) -> bool {
         || s.contains("error decoding response body")
         || s.contains("unexpected eof")
         || s.contains("broken pipe")
-        // reqwest words a client timeout as `operation timed out`, so the PHP-era
-        // `etimedout` needle above never matched it. Measured: every `hary*` search
-        // went straight to a `status:0` failure with this text while the identical
-        // query answered on a second attempt.
-        || s.contains("timed out")
-        || s.contains("timeout")
 }
 
 /// reqwest's `Display` for a send failure is ONLY
@@ -625,7 +629,39 @@ async fn http_json_h_status_inner(
     // on a phone (2026-11-02): `http_json failed … operation timed out`, then
     // `resolve returned no file id … status:0`, then `/api/download` answered
     // `400 MISSING_FILE_ID` — a client error for the origin's outage.
-    wp_note_status(status);
+    //
+    // ARM ONLY FOR "NEVER REACHED THE ORIGIN".
+    //
+    // 2026-11-30: this used to be a bare `wp_note_status(status)`, which arms on
+    // status 0 of ANY kind. A cold relay legitimately takes 10-15 s while our cap is
+    // 6 s, so a normal slow resolve was recorded as an outage and blacked out every
+    // code for 45 s (measured: `wp origin marked down - for_secs 45` logged four
+    // times *during* the tap that armed it). Only a connect-level failure means
+    // "down" — DNS, connect refused/reset, TLS. A read timeout is "slow" and leaves
+    // the gate alone. A `cache_only=1` probe is speculative by definition, so it
+    // never arms the gate either.
+    let probe_call = target.contains("cache_only=1");
+    if status != 0 {
+        wp_note_status(status);
+    } else if !probe_call && err.as_deref().map(is_unreachable_error).unwrap_or(false) {
+        wp_note_status(0);
+    } else if !probe_call {
+        // At most one line a minute: the condition is continuous on a slow origin,
+        // and forty copies of it crowd `debug.log` without adding information.
+        // `compare_exchange` is what makes concurrent callers log once, not once each.
+        let now = crate::storage::now();
+        let last = SLOW_ORIGIN_LOGGED_AT.load(std::sync::atomic::Ordering::Relaxed);
+        if now - last >= 60
+            && SLOW_ORIGIN_LOGGED_AT
+                .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                .is_ok()
+        {
+            log(
+                "origin slow (not down) - outage gate left alone",
+                &serde_json::json!({"url": target, "error": err}),
+            );
+        }
+    }
     if !ok {
         // `auth_recovered` says whether this refusal already went through the
         // re-enrol branch — i.e. one of the `wp auth refused …` lines is in the
@@ -751,6 +787,33 @@ pub fn wp_clear_origin_down() {
         );
     }
 }
+
+/// True when the failure means the request never reached the origin.
+///
+/// `reqwest`'s own classification is flattened into a string by `err_text()`, so
+/// the message is what is left to read. Connect/DNS/TLS wording = the origin (or
+/// the path to it) is unreachable; anything else — in particular `operation timed
+/// out`, which also matches a slow relay — is not evidence of an outage.
+fn is_unreachable_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("timed out") || m.contains("timeout") {
+        return false;
+    }
+    m.contains("connection refused")
+        || m.contains("connection reset")
+        || m.contains("connect error")
+        || m.contains("failed to lookup")
+        || m.contains("dns")
+        || m.contains("no such host")
+        || m.contains("certificate")
+        || m.contains("unreachable")
+}
+
+/// When the "origin slow" line was last written (`0` = never).
+///
+/// Rate-limits a condition that is continuously true on a slow origin; see the
+/// arming site in `http_json_h_status_inner`.
+static SLOW_ORIGIN_LOGGED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 fn note_wp_origin_down() {
     let until = crate::storage::now() + WP_DOWN_SECS;
@@ -925,11 +988,16 @@ mod tests {
             "error sending request for url (…): dns error: failed to lookup address information",
             "error decoding response body: connection closed before message completed",
             "error sending request for url (…): TLS handshake failed: unexpected eof",
-            // reqwest's own wording; the PHP-era `etimedout` needle never matched it.
-            "error sending request for url (…): operation timed out",
         ] {
             assert!(is_connection_reset(msg), "should be retried: {msg}");
         }
+        // A TIMEOUT IS SLOWNESS, NOT A BLOCK. It used to be in the list above, which
+        // sent every slow cold relay to the DPI fallback (telegra.my) and doubled the
+        // wait. That host exists only for an origin the ISP has blocked.
+        assert!(
+            !is_connection_reset("error sending request for url (…): operation timed out"),
+            "a timeout must retry the same host, not switch to the DPI fallback"
+        );
         // An HTTP answer is never a transport failure, whatever the status.
         assert!(!is_connection_reset("503 Service Unavailable"));
     }

@@ -119,14 +119,16 @@ fn suppress_for(bot_id: &str, until: i64) {    let key = bot_id.trim().to_string
 
 /// Can another relay DESTINATION plausibly fix this send error?
 ///
-/// `MEDIA_EMPTY` / `CHAT_WRITE_FORBIDDEN` are about the chat the message targeted
-/// (this bot is not a member of it, or may not post there), not about the
-/// document or the sending bot — so the next destination is worth a try.
+/// `CHAT_WRITE_FORBIDDEN` / `PEER_ID_INVALID` are about the chat the message
+/// targeted (this bot is not a member of it, or may not post there), not about
+/// the document or the sending bot — so the next destination is worth a try.
+///
+/// `MEDIA_EMPTY` is deliberately NOT here any more: measured 2026-12-01, a dead
+/// reference answered it on 55 of 55 destinations, so it is a fact about the
+/// document and the caller stops at the first one (see the mint loop).
 fn another_destination_may_work(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    m.contains("media_empty")
-        || m.contains("media empty")
-        || m.contains("chat_write_forbidden")
+    m.contains("chat_write_forbidden")
         || m.contains("chat write forbidden")
         || m.contains("peer_id_invalid")
         || m.contains("channel_private")
@@ -150,8 +152,7 @@ fn another_destination_may_work(message: &str) -> bool {
         || m.contains("input user deactivated")
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
+fn now_ms() -> i64 {    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
@@ -162,6 +163,68 @@ fn now_ms() -> i64 {
 pub struct Minted {
     pub file_id: String,
     pub peer: String,
+    /// Where the send put the file: enough to READ that message back later instead
+    /// of sending again when the reference inside `file_id` dies.
+    pub msg_id: i32,
+    pub peer_id: i64,
+    pub peer_kind: i32,
+    pub doc_id: i64,
+}
+
+/// How long a stored send anchor is KEPT. This is not a freshness rule: nothing
+/// decides by the clock that an anchor has gone stale. How long a bot can still read
+/// its own message is not documented and not measured, so the read is simply TRIED;
+/// when it fails (message gone, wrong document, no session) the caller's normal
+/// remint/resolve ladder runs and stores a fresh anchor. 30 days only stops the
+/// cache from growing forever.
+const ANCHOR_TTL: i64 = 30 * 86_400;
+
+fn anchor_key(bot_id: &str, short_code: &str) -> String {
+    format!("{}:{}", short_code, bot_id)
+}
+
+/// Remember WHERE a `sendMedia` put the file.
+///
+/// `mint()` already holds the sent message, so this is a byproduct of work being
+/// done: it turns "the reference died, send the file again" into "read the message
+/// we already sent" — measured 58-67 ms for the read versus 100-390 ms for a send,
+/// and mid-stream the send also has to wait behind the origin's relay.
+pub fn remember_anchor(bot_id: &str, short_code: &str, msg_id: i32, peer_id: i64, peer_kind: i32, doc_id: i64) {
+    if bot_id.trim().is_empty() || short_code.trim().is_empty() || msg_id == 0 {
+        return;
+    }
+    let rec = serde_json::json!({
+        "msg_id": msg_id,
+        "peer_id": peer_id,
+        "peer_kind": peer_kind,
+        "doc_id": doc_id,
+        "at": crate::storage::now(),
+    });
+    crate::cache::put("mint_anchor", &anchor_key(bot_id, short_code), &rec, ANCHOR_TTL, 0);
+    // SAY WHERE THE FILE IS (2026-11-30). Nothing logged a stored anchor, so a window
+    // that showed 83 reads and no renewals could not distinguish "never written" from
+    // "always missed". This line is the write half of that pair.
+    log(
+        "anchor stored: the file can be re-read from this message",
+        &serde_json::json!({
+            "bot_id": bot_id,
+            "short_code": short_code,
+            "msg_id": msg_id,
+            "peer_id": peer_id,
+            "peer_kind": peer_kind,
+            "doc_id": doc_id,
+        }),
+    );
+}
+
+/// The peer kind stored with an anchor: 0 user, 1 chat, 2 channel.
+fn peer_kind_code(peer: &grammers_session::types::PeerId) -> i32 {
+    use grammers_session::types::PeerKind;
+    match peer.kind() {
+        PeerKind::User => 0,
+        PeerKind::Chat => 1,
+        PeerKind::Channel => 2,
+    }
 }
 
 /// Why a mint did not happen, in a shape a log line and a diagnostic row can carry.
@@ -392,6 +455,375 @@ fn send_reason(e: &telegram::GramErr) -> MintError {
     MintError::new(reason, m.clone())
 }
 
+/// PROBE (2026-11-30): read one stored SOURCE message back, then fetch a part with
+/// the `file_reference` it returns.
+///
+/// This answers a single question with a measurement instead of a design argument:
+/// can a session we actually hold read an anchor and download with the result?
+/// It sends nothing and uploads nothing — `messages.getMessages` plus one
+/// `upload.getFile`.
+pub async fn read_source(bot_id: &str, peer_id: i64, msg_id: i32) -> Result<serde_json::Value, String> {
+    let pool = crate::lanes::pool_for_bot(bot_id).ok_or_else(|| "no_pool".to_string())?;
+    let entry = match pool.get(bot_id).await {
+        Some(e) => e,
+        None => pool
+            .boot(bot_id, None)
+            .await
+            .map_err(|e| format!("boot: {e}"))?,
+    };
+    let client = entry.pick();
+
+    let t = std::time::Instant::now();
+    // No peer is needed: `messages.getMessages` takes only the ids (a channel would
+    // need `channels.getMessages`). Resolving the peer first was tried and failed —
+    // `messages.getDialogs` answers BOT_METHOD_INVALID for a bot session.
+    let result = client
+        .invoke(&tl::functions::messages::GetMessages {
+            id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId {
+                id: msg_id,
+            })],
+        })
+        .await
+        .map_err(|e| format!("get_messages: {e}"))?;
+    let read_ms = t.elapsed().as_millis() as u64;
+
+    let raw_messages = match result {
+        tl::enums::messages::Messages::Messages(m) => m.messages,
+        tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+        tl::enums::messages::Messages::Slice(m) => m.messages,
+        tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+    };
+
+    let mut doc = None;
+    for m in raw_messages {
+        if let tl::enums::Message::Message(mut mm) = m {
+            let media = mm.media.take();
+            if let Some(tl::enums::MessageMedia::Document(d)) = media {
+                if let Some(tl::enums::Document::Document(x)) = d.document {
+                    doc = Some(x);
+                    break;
+                }
+            }
+        }
+    }
+    let doc = doc.ok_or_else(|| {
+        "message not returned, or it carries no document (deleted, outside this bot's history, or not a file message)"
+            .to_string()
+    })?;
+
+    let target = crate::telegram::DocTarget {
+        dc_id: doc.dc_id,
+        size: doc.size as u64,
+        location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+            tl::types::InputDocumentFileLocation {
+                id: doc.id,
+                access_hash: doc.access_hash,
+                file_reference: doc.file_reference.clone(),
+                thumb_size: String::new(),
+            },
+        ),
+    };
+
+    let t = std::time::Instant::now();
+    let fetched = crate::telegram::fetch_one_chunk(&client, &target, 0, 4096).await;
+    let fetch_ms = t.elapsed().as_millis() as u64;
+
+    Ok(serde_json::json!({
+        "bot_id": bot_id,
+        "peer_id": peer_id,
+        "msg_id": msg_id,
+        "resolve_ms": 0,
+        "read_ms": read_ms,
+        "doc_id": doc.id,
+        "doc_size": doc.size,
+        "ref_len": doc.file_reference.len(),
+        "ref_prefix": doc.file_reference.iter().take(6).map(|b| format!("{:02x}", b)).collect::<String>(),
+        "fetch_ok": fetched.is_ok(),
+        "fetch_bytes": fetched.as_ref().map(|n| *n).unwrap_or(0),
+        "fetch_ms": fetch_ms,
+        "fetch_err": fetched.as_ref().err().map(|e| e.message.clone()).unwrap_or_default(),
+    }))
+}
+
+/// The document carried by one message, read through this bot's own session.
+///
+/// Shared by the three ways a message is used — renewing an id we hold, turning a
+/// `use_message_id` answer into a download target, and rebuilding an id for a message
+/// the ORIGIN named — so the pool boot and the `getMessages` decoding exist once.
+async fn doc_from_message(bot_id: &str, msg_id: i32) -> Option<tl::types::Document> {
+    let pool = crate::lanes::pool_for_bot(bot_id)?;
+    let entry = match pool.get(bot_id).await {
+        Some(e) => e,
+        None => pool.boot(bot_id, None).await.ok()?,
+    };
+    let client = entry.pick();
+    // No peer: `messages.getMessages` takes only the ids (a channel would need
+    // `channels.getMessages`, and resolving a peer first is impossible for a bot —
+    // `messages.getDialogs` answers BOT_METHOD_INVALID).
+    let result = client
+        .invoke(&tl::functions::messages::GetMessages {
+            id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId {
+                id: msg_id,
+            })],
+        })
+        .await
+        .ok()?;
+    let raw = match result {
+        tl::enums::messages::Messages::Messages(m) => m.messages,
+        tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+        tl::enums::messages::Messages::Slice(m) => m.messages,
+        tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+    };
+    for m in raw {
+        if let tl::enums::Message::Message(mut mm) = m {
+            if let Some(tl::enums::MessageMedia::Document(d)) = mm.media.take() {
+                if let Some(tl::enums::Document::Document(x)) = d.document {
+                    return Some(x);
+                }
+            }
+        }
+    }
+    // SAY WHAT CAME BACK, not just that nothing did (2026-11-30). "no document" and
+    // "an empty list" are different answers: the first means the id resolved to a
+    // message that is not a file, the second means the session could not address the
+    // id at all. Without this the caller only ever sees `message_did_not_come_back`.
+    log(
+        "getMessages returned no document",
+        &serde_json::json!({"bot_id": bot_id, "msg_id": msg_id}),
+    );
+    None
+}
+
+/// `current_id` with only the fields a new reference moves replaced.
+///
+/// The type and version bytes stay put, which is what the byte path needs: Telegram
+/// compares the reference, not the string, and the file behind it has not changed.
+fn rebuilt_id(current_id: &str, doc: &tl::types::Document) -> Option<String> {
+    let mut d = fileid::decode_file_id(current_id).ok()?;
+    d.id = doc.id;
+    d.access_hash = doc.access_hash;
+    d.dc_id = doc.dc_id;
+    d.file_reference = Some(doc.file_reference.clone());
+    d.raw = String::new();
+    let id = fileid::encode_file_id(&d);
+    if id.is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+/// Rebuild an id from a message the ORIGIN named, when this client has no anchor.
+///
+/// `fresh=1` answers `{use_message_id:1, src_message_id, …}` — 6 ms instead of a
+/// 5470 ms mint — for a pair the origin already sent, and that answer carries no
+/// `file_id`, so every rung that wants an id rejects it. This reads the named message
+/// and rebuilds `current_id` around the reference it returns, which is the spec's own
+/// recipe and costs one `getMessages` instead of the 3.9-21 s forced mint.
+///
+/// It also stores the anchor, so the NEXT refusal for this pair is answered by
+/// `refresh_by_read` without the origin being asked at all.
+pub async fn renew_from_message(
+    bot_id: &str,
+    short_code: &str,
+    msg_id: i32,
+    peer_id: i64,
+    current_id: &str,
+) -> Option<String> {
+    if msg_id == 0 || current_id.trim().is_empty() {
+        return None;
+    }
+    let doc = match doc_from_message(bot_id, msg_id).await {
+        Some(d) => d,
+        None => return read_declined(bot_id, short_code, msg_id, "named_message_not_returned"),
+    };
+    // The origin named a message for THIS pair. A different document means the id in
+    // hand no longer matches it, so another rung has to produce something new.
+    let held = fileid::decode_file_id(current_id).ok()?;
+    if held.id != doc.id {
+        log(
+            "the message the origin named carries a different document - falling back",
+            &serde_json::json!({
+                "bot_id": bot_id,
+                "short_code": short_code,
+                "msg_id": msg_id,
+                "want_doc": held.id,
+                "got_doc": doc.id,
+            }),
+        );
+        return None;
+    }
+    remember_anchor(bot_id, short_code, msg_id, peer_id, 0, doc.id);
+    let id = rebuilt_id(current_id, &doc)?;
+    log(
+        "renewed the reference from the message the origin named",
+        &serde_json::json!({
+            "bot_id": bot_id,
+            "short_code": short_code,
+            "msg_id": msg_id,
+        }),
+    );
+    Some(id)
+}
+
+/// Why a read gave nothing, in one line.
+///
+/// The rung used to decline silently, which made "83 reads, 0 renewals" a number with
+/// no cause attached — the log could not say whether the anchor was missing, the
+/// message was gone, or the document had moved on. Every early return names its reason.
+fn read_declined(bot_id: &str, short_code: &str, msg_id: i32, reason: &str) -> Option<String> {
+    log(
+        "read-refresh declined",
+        &serde_json::json!({
+            "bot_id": bot_id,
+            "short_code": short_code,
+            "msg_id": msg_id,
+            "reason": reason,
+        }),
+    );
+    None
+}
+
+/// Renew a dead reference by READING the message this client itself sent.
+///
+/// The spec's recipe: `messages.getMessages` on the source, take the new
+/// `file_reference` off the returned document, rebuild the id. No send, no relay,
+/// no origin round-trip — which is what makes it useful BOTH before the first byte
+/// and mid-body, where a send has to queue behind the relay.
+///
+/// Returns `None` for every reason a read cannot answer (no anchor, no session,
+/// wrong document, channel anchor), so the caller's existing ladder still runs.
+pub async fn refresh_by_read(bot_id: &str, short_code: &str, current_id: &str) -> Option<String> {
+    if bot_id.trim().is_empty() || short_code.trim().is_empty() || current_id.trim().is_empty() {
+        return None;
+    }
+    let rec = match crate::cache::get("mint_anchor", &anchor_key(bot_id, short_code)) {
+        Some(r) => r,
+        None => return read_declined(bot_id, short_code, 0, "no_anchor_for_this_pair"),
+    };
+    let msg_id = rec.get("msg_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let doc_id = rec.get("doc_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let kind = rec.get("peer_kind").and_then(|v| v.as_i64()).unwrap_or(0);
+    if msg_id == 0 {
+        return read_declined(bot_id, short_code, 0, "anchor_has_no_message_id");
+    }
+    // A channel message needs `channels.getMessages` with an input channel; only
+    // user/chat anchors are stored, so anything else falls back to the ladder.
+    if kind == 2 {
+        return read_declined(
+            bot_id,
+            short_code,
+            msg_id,
+            "channel_anchor_needs_channels_getMessages",
+        );
+    }
+    // NO AGE CHECK ON PURPOSE. How long a bot can still read its own message is
+    // unknown, so the read is attempted and its failure IS the answer: a message
+    // Telegram no longer returns falls through to the normal remint, which stores a
+    // fresh anchor. Guarding on a guessed lifetime would refuse reads that work.
+
+    let t0 = std::time::Instant::now();
+    let doc = match doc_from_message(bot_id, msg_id).await {
+        Some(d) => d,
+        None => {
+            // THE ANCHOR IS DEAD — FORGET IT (2026-11-30).
+            //
+            // Nothing ever deleted this key, so a message that is gone (removed, or past
+            // the bot-history window) kept paying one failed `getMessages` on every
+            // request for 30 days before the ladder sent. Evicting it means the next
+            // attempt skips the read and goes straight to the send that mints a new
+            // message id.
+            crate::cache::invalidate("mint_anchor", &anchor_key(bot_id, short_code));
+            return read_declined(bot_id, short_code, msg_id, "message_did_not_come_back");
+        }
+    };
+    // A message id read without a peer can, in principle, name another chat's
+    // message. Comparing the document id is what makes that harmless.
+    if doc_id != 0 && doc.id != doc_id {
+        log(
+            "read-refresh returned a different document - falling back",
+            &serde_json::json!({
+                "bot_id": bot_id,
+                "short_code": short_code,
+                "msg_id": msg_id,
+                "want_doc": doc_id,
+                "got_doc": doc.id,
+            }),
+        );
+        // Wrong document for this pair: the anchor can never answer it, so drop it.
+        crate::cache::invalidate("mint_anchor", &anchor_key(bot_id, short_code));
+        return None;
+    }
+
+    // Keep the id's own type/version bytes and swap only what a new reference moves.
+    let id = match rebuilt_id(current_id, &doc) {
+        Some(i) => i,
+        None => return read_declined(bot_id, short_code, msg_id, "could_not_rebuild_the_id"),
+    };
+    log(
+        "read-refresh renewed the reference without a send",
+        &serde_json::json!({
+            "bot_id": bot_id,
+            "short_code": short_code,
+            "msg_id": msg_id,
+            "ms": t0.elapsed().as_millis() as u64,
+        }),
+    );
+    Some(id)
+}
+
+/// PROBE: fetch one 4096-byte part with a given id, through a given bot's session.
+/// Used to prove a refreshed id is usable, not merely well-formed.
+pub async fn probe_fetch(bot_id: &str, file_id: &str, size: u64) -> Result<usize, String> {
+    let pool = crate::lanes::pool_for_bot(bot_id).ok_or_else(|| "no_pool".to_string())?;
+    let entry = match pool.get(bot_id).await {
+        Some(e) => e,
+        None => pool.boot(bot_id, None).await.map_err(|e| format!("boot: {e}"))?,
+    };
+    let client = entry.pick();
+    let target = crate::telegram::prepare_file_target(file_id, size)
+        .map_err(|e| format!("prepare: {e}"))?;
+    crate::telegram::fetch_one_chunk(&client, &target, 0, 4096)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Read a message the ORIGIN named and return a live download target.
+///
+/// This is the other half of `fresh=1`'s `use_message_id` answer: the origin hands
+/// back a message id instead of spending a relay send, and this turns that id into
+/// the `DocTarget` the byte path already streams from. Needs no peer, no access
+/// hash, and no id encoding.
+pub async fn read_target(
+    bot_id: &str,
+    short_code: &str,
+    msg_id: i32,
+    peer_id: i64,
+) -> Option<crate::telegram::DocTarget> {
+    if msg_id == 0 {
+        return None;
+    }
+    let doc = doc_from_message(bot_id, msg_id).await?;
+    // KEEP THE MESSAGE WE JUST READ. Without this the origin's `use_message_id`
+    // answer is used once and thrown away, so every later refresh for this pair
+    // asks the origin again. Storing it here makes the next one local:
+    // `refresh_by_read` (63-71 ms, no origin call, no send).
+    if !short_code.trim().is_empty() {
+        remember_anchor(bot_id, short_code, msg_id, peer_id, 0, doc.id);
+    }
+    Some(crate::telegram::DocTarget {
+        dc_id: doc.dc_id,
+        size: doc.size.max(0) as u64,
+        location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+            tl::types::InputDocumentFileLocation {
+                id: doc.id,
+                access_hash: doc.access_hash,
+                file_reference: doc.file_reference.clone(),
+                thumb_size: String::new(),
+            },
+        ),
+    })
+}
+
 /// Re-send `source_file_id` to one relay account and return the NEW Bot API id.
 ///
 /// The id comes from the SEND RESULT, never from a second resolve: the reply's
@@ -499,12 +931,19 @@ pub async fn mint(bot_id: &str, source_file_id: &str) -> Result<Minted, MintErro
                     tried.push_str(&format!("{name}: {}; ", err.message));
                     continue;
                 }
-                // A relay chat this bot cannot post to refuses with MEDIA_EMPTY
-                // (`send_failed`), which is about the DESTINATION, not the file:
-                // MEASURED 2026-11-27, the same id that answered MEDIA_EMPTY on one
-                // peer minted fine on the next (`refreshed the file reference
-                // locally … source: origin_id`). Try the next destination instead
-                // of handing the caller a temporary id.
+                // STOP AT THE FIRST `MEDIA_EMPTY` (2026-12-01).
+                //
+                // It used to mean "this bot may not post in THAT chat, try the next
+                // destination". The measured behaviour is the opposite: when the
+                // reference is dead for sending, EVERY destination answers it - 55 of
+                // 55 in one attempt, 10.2 s of sends before the caller fell back, and
+                // every relay chat hit for nothing. The error is about the document,
+                // so it is not worth replaying anywhere.
+                let lower = err.message.to_ascii_lowercase();
+                if lower.contains("media_empty") || lower.contains("media empty") {
+                    tried.push_str(&format!("{name}: {}; ", err.message));
+                    return Err(send_reason(&err));
+                }
                 if another_destination_may_work(&err.message) {
                     tried.push_str(&format!("{name}: {}; ", err.message));
                     continue;
@@ -573,6 +1012,10 @@ pub async fn mint(bot_id: &str, source_file_id: &str) -> Result<Minted, MintErro
     Ok(Minted {
         file_id,
         peer: sent_peer,
+        msg_id: message.id(),
+        peer_id: message.peer_id().bare_id().unwrap_or(0),
+        peer_kind: peer_kind_code(&message.peer_id()),
+        doc_id: doc.id,
     })
 }
 
@@ -661,6 +1104,14 @@ pub async fn resend(
     match pm_resend {
         Ok(Ok(minted)) => {
             remember(short_code, bot_id, &minted.file_id);
+            remember_anchor(
+                bot_id,
+                short_code,
+                minted.msg_id,
+                minted.peer_id,
+                minted.peer_kind,
+                minted.doc_id,
+            );
             report(short_code, bot_id, &minted.file_id);
             log(
                 "refreshed the file reference locally - no origin re-mint",

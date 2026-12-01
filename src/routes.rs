@@ -187,6 +187,211 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
         .unwrap_or_default();
     let method = parts.method.as_str().to_uppercase();
 
+    // PROBE (2026-11-30): can a session we hold read a stored source message and
+    // fetch with the reference it returns? Disabled unless the process was started
+    // with PM_PROBE_READ_SOURCE=1, so a normal build never serves it.
+    if raw_path == "/api/probe-read-source"
+        && std::env::var("PM_PROBE_READ_SOURCE").ok().as_deref() == Some("1")
+    {
+        let q = |k: &str| {
+            query
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let bot = q("bot_id");
+        let peer: i64 = q("peer").parse().unwrap_or(0);
+        let msg: i32 = q("msg").parse().unwrap_or(0);
+        let body = match crate::mint::read_source(&bot, peer, msg).await {
+            Ok(v) => serde_json::json!({"ok": 1, "result": v}),
+            Err(e) => serde_json::json!({"ok": 0, "error": e}),
+        };
+        return crate::respond::json_response(200, &body);
+    }
+    // PROBE: the stored send-anchor for a pair, and a read-refresh driven from it.
+    if raw_path == "/api/probe-anchor"
+        && std::env::var("PM_PROBE_READ_SOURCE").ok().as_deref() == Some("1")
+    {
+        let q = |k: &str| {
+            query
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let bot = q("bot_id");
+        let code = q("short_code");
+        // The id the download path would be holding: the minted one this process
+        // remembers, unless the caller names another (e.g. a deliberately old id).
+        let id = {
+            let given = q("id");
+            if given.is_empty() {
+                crate::mint::live(&code, &bot).unwrap_or_default()
+            } else {
+                given
+            }
+        };
+        let anchor = crate::cache::get(
+            "mint_anchor",
+            &format!("{}:{}", code, bot),
+        )
+        .map(|v| (*v).clone())
+        .unwrap_or(serde_json::Value::Null);
+        let refreshed = if id.is_empty() {
+            None
+        } else {
+            crate::mint::refresh_by_read(&bot, &code, &id).await
+        };
+        let size: u64 = q("size").parse().unwrap_or(0);
+        let fetched = match refreshed.as_deref() {
+            Some(rid) => Some(crate::mint::probe_fetch(&bot, rid, size).await),
+            None => None,
+        };
+        let body = serde_json::json!({
+            "ok": 1,
+            "anchor": anchor,
+            "refreshed": refreshed,
+            "changed": refreshed.as_deref().map(|r| r != id).unwrap_or(false),
+            "fetch": fetched.map(|r| match r {
+                Ok(n) => serde_json::json!({"ok": true, "bytes": n}),
+                Err(e) => serde_json::json!({"ok": false, "error": e}),
+            }),
+        });
+        return crate::respond::json_response(200, &body);
+    }
+    // PROBE: the ORIGIN's resolve-file answer, verbatim.
+    //
+    // `resolve_shortcode_forced` runs the refresh ladder first and usually answers
+    // locally, so a body without `src_*` keys means "the origin was never asked" —
+    // not "the origin returned 0". This calls the endpoint itself, so what comes
+    // back is exactly what the response builder produced.
+    if raw_path == "/api/probe-origin-raw"
+        && std::env::var("PM_PROBE_READ_SOURCE").ok().as_deref() == Some("1")
+    {
+        let q = |k: &str| {
+            query
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let mut params = vec![
+            ("short_code".to_string(), q("short_code")),
+            ("bot_id".to_string(), q("bot_id")),
+        ];
+        for k in ["fresh", "cache_only", "force", "nocache"] {
+            if q(k) == "1" {
+                params.push((k.to_string(), "1".to_string()));
+            }
+        }
+        let url = format!("{}/resolve-file", crate::config::wp_api_base());
+        let (body, status) =
+            crate::httpc::http_json_h_status_body(&url, &params, "GET", 20, &[]).await;
+        return crate::respond::json_response(
+            200,
+            &serde_json::json!({"ok": 1, "status": status, "origin": body}),
+        );
+    }
+    // PROBE: is an id the ORIGIN's session minted usable by OUR session?
+    //
+    // Every sendMedia in the lane path rests on `send_lane_id`'s claim that a
+    // reference belongs to the session that minted it (77/78 dead parts, measured
+    // 2026-11-28). That has never been re-measured, and RELAY-FLOW.md only says a
+    // send-response id is usable by "the sender and receiver" — which does not
+    // distinguish the Bot API session from our own MTProto login for the same bot.
+    // One force mint, one 4 KB part through our session: the answer lands in the
+    // body instead of in a comment.
+    if raw_path == "/api/probe-origin-id"
+        && std::env::var("PM_PROBE_READ_SOURCE").ok().as_deref() == Some("1")
+    {
+        let q = |k: &str| {
+            query
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let bot = q("bot_id");
+        let code = q("short_code");
+        let body = crate::resolve::resolve_shortcode_forced(&code, &bot, None).await;
+        let id = ["file_id_mt", "file_id_tmp", "file_id"]
+            .iter()
+            .map(|k| body.get(*k).and_then(|v| v.as_str()).unwrap_or(""))
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let mut size: u64 = q("size").parse().unwrap_or(0);
+        if size == 0 {
+            size = body.get("file_size").and_then(|v| v.as_i64()).unwrap_or(0) as u64;
+        }
+        let fetched = if id.is_empty() || size == 0 {
+            None
+        } else {
+            Some(crate::mint::probe_fetch(&bot, &id, size).await)
+        };
+        // THE WHOLE QUESTION: the raw mint is unusable, but the answer now names the
+        // message the file was delivered in. If reading THAT message yields an id our
+        // session can fetch, then the send was avoidable all along.
+        let msg_id = body
+            .get("src_message_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let peer_id = body.get("src_peer_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let renewed = if msg_id > 0 && !id.is_empty() {
+            crate::mint::renew_from_message(&bot, &code, msg_id, peer_id, &id).await
+        } else {
+            None
+        };
+        let fetched_renewed = match (renewed.as_deref(), size) {
+            (Some(r), s) if s > 0 => Some(crate::mint::probe_fetch(&bot, r, s).await),
+            _ => None,
+        };
+        let out = serde_json::json!({
+            "ok": 1,
+            "short_code": code,
+            "bot_id": bot,
+            "file_id_len": id.len(),
+            "size": size,
+            "use_message_id": body.get("use_message_id").cloned().unwrap_or(serde_json::Value::Null),
+            "src_message_id": msg_id,
+            "fetch": fetched.map(|r| match r {
+                Ok(n) => serde_json::json!({"ok": true, "bytes": n}),
+                Err(e) => serde_json::json!({"ok": false, "error": e}),
+            }),
+            "renewed_len": renewed.as_ref().map(|r| r.len()),
+            "fetch_renewed": fetched_renewed.map(|r| match r {
+                Ok(n) => serde_json::json!({"ok": true, "bytes": n}),
+                Err(e) => serde_json::json!({"ok": false, "error": e}),
+            }),
+        });
+        return crate::respond::json_response(200, &out);
+    }
+    // PROBE: the mid-stream refresh seam itself, so the wiring is observed.
+    if raw_path == "/api/probe-lane-refresh"
+        && std::env::var("PM_PROBE_READ_SOURCE").ok().as_deref() == Some("1")
+    {
+        let q = |k: &str| {
+            query
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let bot = q("bot_id");
+        let code = q("short_code");
+        let held = q("held");
+        let t0 = std::time::Instant::now();
+        let got = crate::download::probe_refresh_lane(&code, &bot, &held).await;
+        let body = serde_json::json!({
+            "ok": 1,
+            "got_len": got.len(),
+            "changed": !got.is_empty() && got != held,
+            "ms": t0.elapsed().as_millis() as u64,
+        });
+        return crate::respond::json_response(200, &body);
+    }
+
     // One settings read per request, then an optional public overlay. With
     // `PM_PUBLIC` off this is exactly the old global document and every branch
     // below behaves as before.
@@ -9351,26 +9556,24 @@ async fn music_stream_payload(ctx: &ReqCtx, short_code: &str) -> Result<MusicStr
     let (resolved, resolve_status) = match music_cheap_resolve(&code, &bot).await {
         CheapResolve::Hit(row) => (row, 200u16),
         CheapResolve::Queued => {
-            // The origin's drain is already fetching this track. A relay here is
-            // the exact storm the batch path refuses to start (it would fight that
-            // drain for the same per-bot lock), and it costs the viewer 12 s before
-            // the same 503. Answer in ~0.5 s and let the player retry.
+            /* SAME AS A MOVIE (2026-11-30).
+             *
+             * This used to refuse: "the drain is already fetching this track, a
+             * relay would fight it". That reasoning holds only while the drain can
+             * actually run. Measured today: 1 686 pairs closed for 12k-70k s, so the
+             * drain mints nothing, the row never appears, and music sat at
+             * `503 Track is being prepared` through 4 taps per track — 0/3 playable —
+             * while a 1 GB movie resolved cold in 6.9 s through the very ladder this
+             * branch was refusing to use.
+             *
+             * A queued row is "no row yet", not a verdict. So take the movie path:
+             * resolve through the shared ladder, which relays and mints.
+             */
             log(
-                "eclipse stream: queued at the origin, not relaying",
+                "eclipse stream: queued at the origin - resolving like a movie",
                 &serde_json::json!({"short_code": code, "bot_id": bot}),
             );
-            let mut resp = json_response(
-                503,
-                &serde_json::json!({
-                    "error": "Track is being prepared",
-                    "message": "The origin queued this track. Retry in a few seconds.",
-                }),
-            );
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("5"),
-            );
-            return Err(resp);
+            resolve_stream_target(&code).await
         }
         CheapResolve::Miss => resolve_stream_target(&code).await,
     };

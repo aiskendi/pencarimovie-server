@@ -10,7 +10,7 @@
 //! "not found for this request" short-circuit.
 //!
 //! Storage is [`crate::cache`] (L1 memory + redb), keyed `resolve` / `resolve_fresh`
-//! on `short_code:bot_id` — a file id is **bot-specific**, so the bot is part of
+//! on `short_code:bot_id` â€” a file id is **bot-specific**, so the bot is part of
 //! the key. The old `resolve_cache_<md5>.json` files and the unbounded
 //! `Mutex<HashMap>` are gone (the latter never evicted).
 
@@ -48,14 +48,14 @@ const FRESH_MEMO_TTL: i64 = 10;
 ///
 /// ONLY a proven absence (`ok:0` + "File not found") may set this. A code the
 /// origin merely QUEUED ("Enqueued for background warmup" / "Deferred (warmup
-/// paced)") is not missing — suppressing it for 60 s is how the one row a viewer
+/// paced)") is not missing â€” suppressing it for 60 s is how the one row a viewer
 /// taps stays cold.
 const RESOLVE_MISS_TTL: i64 = 60;
 
 /// How many short codes ONE `/resolve-files` request may carry.
 ///
 /// The origin hard-caps the batch at 50 (`array_slice($short_codes, 0, 50)`,
-/// main.php:5553) and SILENTLY DROPS the rest — so this must never exceed it.
+/// main.php:5553) and SILENTLY DROPS the rest â€” so this must never exceed it.
 /// 50 is also what the origin's own caller uses, and the batch endpoint is cheap
 /// by construction (Redis per code + three batched Manticore queries for the
 /// whole set), so a bigger payload costs the origin almost nothing extra while
@@ -76,7 +76,7 @@ const BATCH_MEMO_TTL: i64 = 90;
 ///
 /// Measured live: three codes came back `Enqueued for background warmup`, the
 /// origin's drain warmed them seconds later, and a 90 s memo kept handing the
-/// stale "queued" answer back — so the list never picked up the ids it had just
+/// stale "queued" answer back â€” so the list never picked up the ids it had just
 /// been given. A queued answer is a PROMISE, not a result, so it is memoised only
 /// long enough to collapse the burst that produced it.
 const BATCH_PENDING_MEMO_TTL: i64 = 15;
@@ -84,7 +84,7 @@ const BATCH_PENDING_MEMO_TTL: i64 = 15;
 /// Hard ceiling on how many codes one prefetch pass may send upstream.
 ///
 /// This is NOT a per-request limit (see [`BATCH_CHUNK`]). It mirrors the ORIGIN'S
-/// OWN PENDING CAP — `TGFILE_PREWARM_MAX_PENDING` (core-files.php:5332), which is
+/// OWN PENDING CAP â€” `TGFILE_PREWARM_MAX_PENDING` (core-files.php:5332), which is
 /// 40 and keeps the NEWEST codes:
 ///
 /// ```php
@@ -94,11 +94,11 @@ const BATCH_PENDING_MEMO_TTL: i64 = 15;
 ///
 /// So anything past the first 40 of a pass is DISCARDED on arrival. Measured
 /// before this cap: browsing seven episodes of one series pushed 83+79+67+66+58+
-/// 73+68 = 494 codes into a 40-slot queue — ~92 % of the upload discarded, and each
+/// 73+68 = 494 codes into a 40-slot queue â€” ~92 % of the upload discarded, and each
 /// episode evicting the previous episode's queue. Sending 40 produces the identical
 /// warm set with half the chunks and 43 fewer Redis/Manticore lookups per request.
 ///
-/// 40 is still 3.3× the old `PREWARM_LIMIT` of 12, and it is the most the origin
+/// 40 is still 3.3Ã— the old `PREWARM_LIMIT` of 12, and it is the most the origin
 /// can hold anyway.
 pub const PREWARM_HARD_CAP: usize = 40;
 
@@ -132,14 +132,25 @@ fn has_id(v: &Value) -> bool {
     !a.is_empty() || !b.is_empty()
 }
 
+/// `fresh=1` answered with a MESSAGE to read instead of a file_id.
+///
+/// The origin names the message `saving_do_action()` recorded for the send, so the
+/// caller renews the reference with `messages.getMessages` â€” a read, not a relay
+/// send. Such an answer is a RESULT, not a miss: the retry ladder must stop on it
+/// and the byte path must turn it into a target.
+fn reads_message(v: &Value) -> bool {
+    v.get("use_message_id").and_then(|x| x.as_i64()) == Some(1)
+        && v.get("src_message_id").and_then(|x| x.as_i64()).unwrap_or(0) > 0
+}
+
 /// Only a resolved id is worth keeping: an error body must never be cached, or the
 /// next request would replay it for two hours.
 pub fn resolve_shortcode_cached(short_code: &str, bot_id: &str) -> Option<Value> {
     let key = cache_key(short_code, bot_id);
     let hit = cache::get("resolve", &key)?;
     // Two origin answers carry an id but NOT the catalog metadata:
-    //   • `/resolve-files` (batch) — `ok/short_code/file_id_mt/bot_id` only;
-    //   • `/resolve-file`'s stale-refresh branch — `refreshed:1` + the id, no
+    //   â€¢ `/resolve-files` (batch) â€” `ok/short_code/file_id_mt/bot_id` only;
+    //   â€¢ `/resolve-file`'s stale-refresh branch â€” `refreshed:1` + the id, no
     //     `title`.
     // Cached as a "resolve" they are ids with nothing attached, and every
     // metadata consumer breaks: `/eclipse/stream/<code>` answered
@@ -164,7 +175,7 @@ fn jstr(v: &Value, key: &str) -> String {
 /// not have one. Requiring `title` alone dropped those ids on the floor: the
 /// origin had just minted a working reference, the engine refused to keep it, and
 /// the next Play re-resolved a code it had already answered. `file_name` is the
-/// same fact under a different key, and both consumers already fall back to it —
+/// same fact under a different key, and both consumers already fall back to it â€”
 /// the stream builder and the eclipse builder in [`crate::routes`] each read
 /// `title` and then `file_name`.
 fn title_of(v: &Value) -> String {
@@ -186,6 +197,15 @@ fn file_size_of(v: &Value) -> u64 {
 }
 
 pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
+    // NOT AN ANCHOR: a message id the ORIGIN named (2026-11-30).
+    //
+    // `src_message_id` comes from the send the ORIGIN performed, so it addresses a
+    // message in that sender's chat. Reading it back needs a peer this session does
+    // not hold, and every attempt answered `message_did_not_come_back` â€” measured over
+    // one suite run: 4 reads, 4 declined, ids 3980244 / 2687333 / 19345496 / 7733604.
+    // Only a message THIS bot sent is one it can read by id, so anchors are written by
+    // `mint::resend()` (its own sendMedia reply) and by `read_target()` alone.
+    let _ = (short_code, bot_id, data);
     if !has_id(data) {
         return;
     }
@@ -208,7 +228,7 @@ pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
     }
     // Stamp WHEN the id was minted. A Telegram `file_reference` lives ~1 h, and
     // the download path refuses an id that was never PROVEN by a real fetch once
-    // it is older than that — otherwise every Play starts with a guaranteed
+    // it is older than that â€” otherwise every Play starts with a guaranteed
     // `FILE_REFERENCE_EXPIRED` plus a re-resolve the browser player does not
     // wait for (its `<audio>` element errors after ~20 s).
     let mut stamped = data.clone();
@@ -235,7 +255,7 @@ pub fn invalidate_resolve_cache(short_code: &str, bot_id: &str) {
 /// The durable id this bot gets back from `sendMedia` used to live only in
 /// `mint`'s in-process map, so every restart (a Heroku dyno cycle, an app update)
 /// threw it away and the bot paid another relay send for a pair it had already
-/// minted. This writes it where a later Play — and a later PROCESS — reads it.
+/// minted. This writes it where a later Play â€” and a later PROCESS â€” reads it.
 ///
 /// Only an EXISTING row is updated: an id with no size/title is exactly what
 /// [`resolve_shortcode_cached`] refuses to serve, so creating one here would be
@@ -299,7 +319,7 @@ pub async fn resolve_shortcode_fresh_from(
     );
     // `force=1&nocache=1` IS the refresh: the origin drops the ephemeral caches,
     // re-mints the reference with one send and persists it. There is no separate
-    // `stale` parameter to send — one knob, one behaviour. The local re-send in
+    // `stale` parameter to send â€” one knob, one behaviour. The local re-send in
     // [`resolve_shortcode_status_inner`] runs first and only a `None` from it
     // reaches that knob.
     let res = resolve_shortcode_from(short_code, bot_id, true, held).await;
@@ -313,7 +333,7 @@ pub async fn resolve_shortcode_fresh_from(
 ///
 /// The mid-body recovery needs an id minted AFTER the failure. The memo is
 /// written by the very mint that produced the dead id, and [`crate::cache`]
-/// buffers writes for up to 400 ms — so `invalidate_resolve_cache()` can run
+/// buffers writes for up to 400 ms â€” so `invalidate_resolve_cache()` can run
 /// BEFORE that buffered put lands, and the "refresh" then hands back the same
 /// dead reference. MEASURED 2026-11-26 on the first request through a new
 /// api_id lane: mint, first body part 400 `FILE_REFERENCE_EXPIRED`, memo hit,
@@ -340,7 +360,7 @@ fn not_found_result(v: &Value) -> bool {
 /// Did the origin REFUSE the BOT, rather than the file?
 ///
 /// `bot_dead: true` is the origin's verdict carried in the body (`410` is the
-/// status it uses for it). Both mean the row must leave the pool — the token is
+/// status it uses for it). Both mean the row must leave the pool â€” the token is
 /// dead and every retry costs the player a `Retry-After`.
 pub fn dead_bot_result(v: &Value) -> bool {
     match v.get("bot_dead") {
@@ -371,7 +391,7 @@ fn dead_verdict(v: &Value, status: u16) -> bool {
 /// Remove a dead bot from the pool and log the origin's own reason.
 ///
 /// The pool is the operator's: this only deletes the row (and its session), never
-/// leases a replacement — see `session::lease_guest_bot`. Annotations are added
+/// leases a replacement â€” see `session::lease_guest_bot`. Annotations are added
 /// to `res` so the download path can answer `410 BOT_DEAD` with the same sentence.
 fn retire_if_dead(bot: &str, res: &mut Value, status: u16) -> bool {
     if !dead_verdict(res, status) {
@@ -422,12 +442,12 @@ pub async fn resolve_shortcode_from(
 /// pre-flight and its recovery ladder both come here ([`resolve_shortcode`] and
 /// [`resolve_shortcode_concurrent`], which is a loop over it), as do
 /// `/api/resolve-shortcode`, the stream-list prewarm's per-code fallback, `/thumb`
-/// and `/eclipse`. The batch endpoint is NOT a byte path — it answers metadata to
-/// build `/stream` lists from, and a Play re-resolves its own code here — so
+/// and `/eclipse`. The batch endpoint is NOT a byte path â€” it answers metadata to
+/// build `/stream` lists from, and a Play re-resolves its own code here â€” so
 /// leaving `resolve_shortcodes_batch_ext` alone is deliberate: minting a 50-code
 /// chunk would send 50 messages for a list render.
 ///
-/// `bypass_cache` SKIPS the mint. That branch is `force=1&nocache=1` — the origin
+/// `bypass_cache` SKIPS the mint. That branch is `force=1&nocache=1` â€” the origin
 /// has just re-minted the reference itself, so a send here would be a SECOND
 /// round-trip for the same reference, on the most latency-sensitive path in the
 /// engine. The local re-send the operator asked for (CHANGE 1) happens BEFORE
@@ -446,13 +466,13 @@ async fn mint_adopt(short_code: &str, bot: &str, res: Value, bypass_cache: bool)
 /// The music route needs "the origin is BUSY" apart from "no such track". The
 /// plugin answers `503 Server busy resolving file` with `retry_after: 5` while a
 /// Telegram relay runs for that code, and the fast ladder below (1.2/1.5/1.5 s)
-/// is entirely inside that window — so a busy origin reached the music client as
+/// is entirely inside that window â€” so a busy origin reached the music client as
 /// `404 Track not found` and the track was skipped. Measured live: four 503s in
 /// 4.3 s, then `{"error":"Track not found"}`; the same code resolved in one try a
 /// minute later.
 ///
 /// Hard-bounded by [`RESOLVE_BUDGET`]: a ladder that runs out of time answers
-/// status `0`, which both callers already read as "origin busy" → 503 +
+/// status `0`, which both callers already read as "origin busy" â†’ 503 +
 /// `Retry-After`, instead of hanging into the router's own kill.
 /// The one body a resolve answers when the origin could not be reached at all.
 ///
@@ -515,12 +535,12 @@ pub async fn resolve_shortcode_status_from(
 
 /// How long ONE `/resolve-file` ladder may occupy a request.
 ///
-/// Heroku kills a request at 30 s (`H12`, then a 503 with no body — indistinguishable
+/// Heroku kills a request at 30 s (`H12`, then a 503 with no body â€” indistinguishable
 /// from a dead file). The ladder in [`resolve_shortcode_status_inner`] costs, in the
 /// worst case where the origin times out on every rung:
-/// `6 + 5 + 6 + (1.2+6) + (1.5+6) + (1.5+6) ≈ 39 s`. One Play can trigger that
+/// `6 + 5 + 6 + (1.2+6) + (1.5+6) + (1.5+6) â‰ˆ 39 s`. One Play can trigger that
 /// twice (the foreground resolve plus `/api/download`'s own refresh), which is
-/// exactly the steady 3–6 `503` per concurrency level the stress run recorded —
+/// exactly the steady 3â€“6 `503` per concurrency level the stress run recorded â€”
 /// including the warm-up, where 2 of 20 URLs died at 30.8 s each. 20 s leaves the
 /// router headroom to send the answer.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(20);
@@ -528,11 +548,19 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(20);
 /// Ceiling for one rung's LOCAL re-send (CHANGE 1).
 ///
 /// A measured mint is 100-390 ms; this is only long enough for a slow one and
-/// short enough that a stuck send still leaves the next rung its turn — the
+/// short enough that a stuck send still leaves the next rung its turn â€” the
 /// download pre-flight gives this whole call 6 s
 /// (`download::PREFLIGHT_RESOLVE_SECS`). `mint::MINT_TIMEOUT` (6 s) is the ceiling
 /// on the adopt path, where the ladder around it still runs afterwards.
 const LOCAL_REFRESH_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Ceiling for the read rung of a refused reference's refresh.
+///
+/// A read is 58-71 ms measured, so this is only long enough for a cold bot boot on
+/// top of one round trip; short enough that a wedged socket still leaves the rungs
+/// that can answer their turn. The read needs Telegram, never WordPress, so it is
+/// not gated by the origin-down window the same way the origin rungs are.
+const READ_REFRESH_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Ceiling for the `fresh=1` rung of a refused reference's refresh (CHANGE 2).
 ///
@@ -551,10 +579,21 @@ const FRESH_ORIGIN_SECS: u64 = 10;
 
 /// One way to get a live reference for a refused one, in the order they are tried.
 ///
-/// Kept as data, not as control flow, so the ORDER — which is the whole change — is
+/// Kept as data, not as control flow, so the ORDER â€” which is the whole change â€” is
 /// pinned by a test that touches no network.
 #[derive(Debug, PartialEq, Eq)]
 enum Refresh {
+    /// READ the message this client itself sent, and rebuild the reference from the
+    /// document it returns. Carries the id whose type/version bytes the rebuilt id
+    /// keeps â€” the id the caller was streaming, because that is the document the
+    /// anchor for `(bot, code)` must match.
+    ///
+    /// This is the spec's own recipe (`messages.getMessages`), measured 58-71 ms on
+    /// this box against 145-153 ms for one `sendMedia`. It is first because it is the
+    /// only rung that answers without a send, a relay leg or an origin round trip â€”
+    /// and it costs one cache lookup when there is no anchor, so a code this client
+    /// never sent falls straight through.
+    Read(String),
     /// Re-send an id this process holds. The label names the rung in the log line:
     /// `minted_id` (this process minted it, so the bot can address it) or
     /// `caller_id` (the id the caller was streaming when Telegram refused it).
@@ -563,7 +602,7 @@ enum Refresh {
     /// NOT read directly: this rung SENDs it once and answers with the reply's id.
     /// (The `force=1&nocache=1` answer is the one that is used as-is.)
     OriginFresh,
-    /// The origin's PLAIN resolve — no `fresh=1`. This is the cheap rung, and it is
+    /// The origin's PLAIN resolve â€” no `fresh=1`. This is the cheap rung, and it is
     /// first for a reason: the origin answers it from the id the destination bot's own
     /// webhook published (`tgfile_mint_{bot}_{code}`), which is a round trip of ~50 ms
     /// warm. Measured 2026-11-29: without this rung a WARM code whose held reference had
@@ -575,21 +614,27 @@ enum Refresh {
 
 /// The rungs, in order, for one refused reference.
 ///
-/// 1. the id THIS process minted for the pair (<= 300 s, so live) — a send it can
+/// 1. a READ of the message that carried the document, when an id is in hand to
+///    rebuild from â€” `messages.getMessages`, ~58-71 ms, no send and no relay leg.
+///    It declines (and the ladder continues) for a code this client never sent;
+/// 2. the id THIS process minted for the pair (<= 300 s, so live) â€” a send it can
 ///    always address, ~100-390 ms;
-/// 2. the origin's `fresh=1` mint (CHANGE 2) — an id minted FOR this bot by
+/// 3. the origin's PLAIN resolve â€” the id the destination's webhook already
+///    published, ~50 ms warm;
+/// 4. the origin's `fresh=1` mint (CHANGE 2) â€” an id minted FOR this bot by
 ///    construction, which is what the caller-id re-send could not produce:
 ///    `sendMedia` only accepts an id the sending bot owns, and Telegram answers
 ///    `MEDIA_EMPTY` otherwise (measured 39/19 on sinta/fikri, i.e. nearly every
 ///    attempt, after which the origin was paid anyway);
-/// 3. the id the CALLER holds — the old first rung, kept as the fallback for an
+/// 5. the id the CALLER holds â€” the old first rung, kept as the fallback for an
 ///    origin that does not answer `fresh` (or answers the same id), so this change
 ///    can only add a rung, never remove one.
 ///
-/// `origin_up` false drops rung 2 alone: rungs 1 and 3 need Telegram, not WordPress,
-/// so a play still recovers while the origin is unreachable.
+/// `origin_up` false drops rungs 3 and 4: the read, the local sends and the caller's
+/// own id need Telegram, not WordPress, so a play still recovers while the origin is
+/// unreachable.
 ///
-/// Rung 3 is skipped when it is the SAME id rung 1 just re-sent: a refused send is
+/// Rung 5 is skipped when it is the SAME id rung 2 just re-sent: a refused send is
 /// Telegram saying that id is dead, and sending it twice would spend a second
 /// round-trip on the path that is already late.
 fn refresh_rungs(
@@ -600,7 +645,16 @@ fn refresh_rungs(
 ) -> Vec<Refresh> {
     let minted = crate::mint::live(short_code, bot_id);
     let held = held.map(str::trim).filter(|s| !s.is_empty());
-    let mut out: Vec<Refresh> = Vec::with_capacity(3);
+    let mut out: Vec<Refresh> = Vec::with_capacity(4);
+    // READ FIRST (2026-11-30). The refused reference is usually on a file this client
+    // sent itself, and that message is still in the bot's own history: reading it back
+    // is the spec's recipe and the cheapest rung there is. It goes before the local
+    // re-send because a read cannot be flood-refused and leaves no message behind.
+    // `refresh_by_read` declines a document that no longer matches the anchor, so a
+    // code whose anchor belongs to another file falls through to the sends.
+    if let Some(id) = held.or(minted.as_deref()) {
+        out.push(Refresh::Read(id.to_string()));
+    }
     if let Some(id) = &minted {
         out.push(Refresh::Local(id.clone(), "minted_id"));
     }
@@ -624,8 +678,8 @@ fn refresh_rungs(
 ///
 /// Two answers are unusable, and both must fall through to the local rungs:
 ///
-///   * no id at all — the origin could not mint one;
-///   * THE id the caller already holds — that is the origin serving its own step-3
+///   * no id at all â€” the origin could not mint one;
+///   * THE id the caller already holds â€” that is the origin serving its own step-3
 ///     row (`tg_file_id`), i.e. the very reference Telegram just refused. Accepting
 ///     it would hand back a dead id AND skip the local send that might still work.
 ///     Same-id-means-cache is the rule a forced refresh already follows elsewhere
@@ -646,7 +700,7 @@ fn fresh_id(res: &Value, held: Option<&str>) -> Result<String, &'static str> {
 /// A usable `fresh=1` body, normalised so the byte path can read it.
 ///
 /// The origin's step 4 answers `file_id_tmp` with `file_id_mt: null`
-/// (core-files.php:4475-4628) — that IS the fresh Bot-API id, but every consumer
+/// (core-files.php:4475-4628) â€” that IS the fresh Bot-API id, but every consumer
 /// here reads `file_id_mt` then `file_id` (`download::id_of`, `mint::source_id`), so
 /// a tmp-only answer would look like "no id". Both fields are rewritten to the one
 /// id that names the new reference, exactly as [`crate::mint::adopt`] does.
@@ -671,13 +725,13 @@ fn fresh_body(res: Value, held: Option<&str>) -> Result<Value, &'static str> {
 /// `tg_file_id` itself is not documented, and a duplicate upsert is cheap while a
 /// cold next resolve is not.
 /// The origin's PLAIN resolve: no `fresh=1`, so it is served from whatever the origin
-/// already holds for `(bot, code)` — normally the id the destination's own webhook
+/// already holds for `(bot, code)` â€” normally the id the destination's own webhook
 /// published, which is a warm round trip of ~50 ms.
 ///
 /// This exists because a refused reference on a WARM code used to fall straight into the
 /// cold path. Measured 2026-11-29: `Jius3X` 15.7 s and `0B0bs3` 18.5 s then busy, while
 /// `tgfile_mint_*` for both was already populated. The plain answer is used AS-IS (like
-/// `force=1&nocache=1`), because the id belongs to this bot — no sendMedia is needed to
+/// `force=1&nocache=1`), because the id belongs to this bot â€” no sendMedia is needed to
 /// make it addressable. The timeout is deliberately short: a warm hit is ~50 ms, and a
 /// cold miss must fall through to `OriginFresh` rather than spend the budget here.
 async fn origin_cached(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
@@ -733,6 +787,37 @@ async fn origin_fresh(short_code: &str, bot_id: &str, held: Option<&str>) -> Opt
     ];
     let (res, status) =
         http_json_h_status_body(&url, &params, "GET", FRESH_ORIGIN_SECS, &[]).await;
+    // READ THE MESSAGE, WHATEVER ELSE THE ANSWER CARRIED (2026-11-30).
+    //
+    // `PM_FRESH_READ` answers `{use_message_id:1, src_message_id, â€¦}` with no id, and
+    // a normal mint answers a `file_id` PLUS the same `src_message_id`. Only the first
+    // shape used to be read; the second was consumed as an id â€” and an id minted by
+    // the origin's session answers 400 `FILE_REFERENCE_EXPIRED` on our first part, so
+    // that path paid a `sendMedia` to convert it. Both shapes name a message this bot
+    // can read, so both are read: the rebuilt id is ours, and the send is skipped.
+    if res.get("src_message_id").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+        let msg_id = res
+            .get("src_message_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let peer_id = res.get("src_peer_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        if let Some(held) = held {
+            if let Some(id) =
+                crate::mint::renew_from_message(bot_id, short_code, msg_id, peer_id, held).await
+            {
+                crate::mint::report(short_code, bot_id, &id);
+                log(
+                    "fresh=1 named a message - renewed it by reading, no send",
+                    &serde_json::json!({
+                        "short_code": short_code,
+                        "bot_id": bot_id,
+                        "msg_id": msg_id,
+                    }),
+                );
+                return Some(id_body(short_code, bot_id, &id));
+            }
+        }
+    }
     match fresh_body(res, held) {
         Ok(body) => {
             let id = jstr(&body, "file_id_mt");
@@ -816,11 +901,59 @@ fn id_body(short_code: &str, bot: &str, id: &str) -> Value {
     body
 }
 
+/// One READ of the anchor message for this `(bot, code)`, bounded.
+///
+/// The returned id keeps the type and version bytes of `current_id` and carries only
+/// a new `file_reference`, which is exactly what the byte path needs: everything else
+/// about the file is unchanged, and Telegram compares the reference, not the string.
+///
+/// `None` for every reason the read cannot help â€” no anchor, a document that no
+/// longer matches, an unchanged reference, a read that timed out. The caller's ladder
+/// continues, so this rung can only add an answer, never turn one into a failure.
+async fn read_refresh(short_code: &str, bot: &str, current_id: &str) -> Option<String> {
+    // SAY SO BEFORE THE READ. Without this line a refusal shows only "fresh resolve
+    // memo miss - resolving with force+nocache", which names the LAST rung and hides
+    // the fact that every cheaper one ran first. Measured 2026-11-30 on `L4iCDC`: the
+    // read declined for want of an anchor and the log looked like a forced mint.
+    log(
+        "read rung: reading the message before any send",
+        &serde_json::json!({"short_code": short_code, "bot_id": bot}),
+    );
+    let id = match tokio::time::timeout(
+        READ_REFRESH_TIMEOUT,
+        crate::mint::refresh_by_read(bot, short_code, current_id),
+    )
+    .await
+    {
+        Ok(v) => v?,
+        Err(_) => {
+            log(
+                "read refresh did not finish in time - trying the sends",
+                &serde_json::json!({
+                    "short_code": short_code,
+                    "bot_id": bot,
+                    "window_ms": READ_REFRESH_TIMEOUT.as_millis() as u64,
+                }),
+            );
+            return None;
+        }
+    };
+    // An unchanged id means the message still holds the reference Telegram refused:
+    // the read told us nothing and another rung has to produce something new.
+    if id.is_empty() || id == current_id {
+        return None;
+    }
+    // This process can now address the id, so the next rung and every lane after it
+    // gets it from `mint::live` instead of paying for a second read.
+    crate::mint::remember(short_code, bot, &id);
+    Some(id)
+}
+
 /// A REFUSED reference, refreshed before the origin's forced ladder (CHANGE 1+2).
 ///
 /// Walks [`refresh_rungs`] and returns the body for the first rung that produced a
 /// live id. `None` means every rung declined, and the caller's forced ladder
-/// (`force=1&nocache=1`) is the only source left — byte-for-byte the behaviour
+/// (`force=1&nocache=1`) is the only source left â€” byte-for-byte the behaviour
 /// before this existed, so a mint failure can never change a request's outcome.
 async fn refresh_before_origin(
     short_code: &str,
@@ -830,6 +963,11 @@ async fn refresh_before_origin(
     let rungs = refresh_rungs(short_code, bot, held, crate::httpc::wp_origin_down_secs() == 0);
     for rung in rungs {
         match rung {
+            Refresh::Read(id) => {
+                if let Some(new_id) = read_refresh(short_code, bot, &id).await {
+                    return Some(id_body(short_code, bot, &new_id));
+                }
+            }
             Refresh::Local(id, label) => {
                 if let Some(new_id) = one_local(short_code, bot, &id, label).await {
                     return Some(id_body(short_code, bot, &new_id));
@@ -907,15 +1045,15 @@ async fn resolve_shortcode_status_inner(
     //
     // `bypass_cache` is the ladder's `force=1&nocache=1` rung, which every caller
     // reaches after Telegram said the reference is dead or stale. It used to go
-    // straight to the origin's own forced re-mint — the slowest, rate-limited way to
-    // get a fresh `file_reference` — while `mint_adopt` deliberately skipped the mint
+    // straight to the origin's own forced re-mint â€” the slowest, rate-limited way to
+    // get a fresh `file_reference` â€” while `mint_adopt` deliberately skipped the mint
     // on this branch. [`refresh_before_origin`] runs first now: this process's own
     // live mint, then the origin's `fresh=1` mint (an id minted FOR this bot, the one
-    // thing the local re-send could not produce — `MEDIA_EMPTY`), then the id the
+    // thing the local re-send could not produce â€” `MEDIA_EMPTY`), then the id the
     // caller holds; only when all of them decline is the forced ladder paid.
     //
     // It sits BEFORE the origin-down gate on purpose: rungs 1 and 3 need Telegram,
-    // not WordPress, so a play can still recover while the origin is unreachable —
+    // not WordPress, so a play can still recover while the origin is unreachable â€”
     // `refresh_before_origin` drops only the rung that needs the origin. Nothing here
     // can change the request's outcome: on `None` the ladder below is byte-for-byte
     // what it was, and one log line has already named the reason.
@@ -1000,8 +1138,8 @@ async fn resolve_shortcode_status_inner(
         }),
     );
     // The origin is not going to answer five seconds from now: the call that just
-    // failed ARMED the gate. Everything below — the 5 s backoff and the three
-    // 1.2/1.5/1.5 s polls — was pure dead wait with the answer already known,
+    // failed ARMED the gate. Everything below â€” the 5 s backoff and the three
+    // 1.2/1.5/1.5 s polls â€” was pure dead wait with the answer already known,
     // measured at 9.4 s per Play against a dead origin.
     if status == 0 && crate::httpc::wp_origin_down_secs() > 0 {
         return origin_unreachable_result();
@@ -1017,11 +1155,11 @@ async fn resolve_shortcode_status_inner(
     //     it could never outlast the work it was waiting for;
     //   - the call it guarded asked the identical question, so the wait bought
     //     nothing the next rung does not;
-    //   - the origin's answer is not a verdict either — a busy origin is exactly
+    //   - the origin's answer is not a verdict either â€” a busy origin is exactly
     //     what the `fresh=1` ladder below is for, and that rung MINTS and answers
     //     in the same call.
     //
-    // Go straight to the ladder. A flooded PAIR is handled where it belongs — by
+    // Go straight to the ladder. A flooded PAIR is handled where it belongs â€” by
     // the per-(sender, chat) flood mark, which fails that pair fast instead of
     // making the whole bot wait.
     if !has_id(&res) && (status >= 500 || status == 0) && !not_found_result(&res) {
@@ -1037,6 +1175,11 @@ async fn resolve_shortcode_status_inner(
     if not_found_result(&res) {
         return (res, status);
     }
+    // A read-this-message answer is the fresh reference already; asking again would
+    // only spend another origin call for the same message id.
+    if !has_id(&res) && reads_message(&res) {
+        return (res, status);
+    }
 
     // Telegram background relay was just triggered: poll 3x (1.2s, 1.5s, 1.5s).
     //
@@ -1048,8 +1191,8 @@ async fn resolve_shortcode_status_inner(
     // twice as often.
     //
     // 2026-11-25: the delays were [1200, 1500, 1500] = 4.2 s of sleeping. `fresh=1`
-    // is SYNCHRONOUS — the origin performs the handover and returns the id in the
-    // same call (measured 0.139 s p50, 2.96 s worst on a cold code) — so waiting
+    // is SYNCHRONOUS â€” the origin performs the handover and returns the id in the
+    // same call (measured 0.139 s p50, 2.96 s worst on a cold code) â€” so waiting
     // 1.2 s before asking again costs more than the answer takes. Short, rising
     // delays keep the retry cheap without hammering: total 1.7 s instead of 4.2 s.
     let mut retry = params.clone();
@@ -1067,6 +1210,9 @@ async fn resolve_shortcode_status_inner(
             save_resolve_cache(short_code, &bot, &res);
             return (res, status);
         }
+        if reads_message(&res) {
+            return (res, status);
+        }
         if retire_if_dead(&bot, &mut res, status) {
             return (res, status);
         }
@@ -1079,14 +1225,14 @@ async fn resolve_shortcode_status_inner(
 
 /// `fd_resolve_shortcode_concurrent()`: the PHP races candidate bots with
 /// `curl_multi` and returns the first winner. This port walks the same
-/// candidate order serially — identical results, and it avoids N concurrent
+/// candidate order serially â€” identical results, and it avoids N concurrent
 /// WordPress calls from one request (which the origin rate-limits).
 ///
 /// Bounded by [`RESOLVE_BUDGET`] exactly like [`resolve_shortcode_status`], and
 /// for the same reason: this is the fan-out every caller reaches when it has no
-/// bot id, so `N bots × one budgeted attempt` was still an UNBOUNDED request.
+/// bot id, so `N bots Ã— one budgeted attempt` was still an UNBOUNDED request.
 /// Measured against an unreachable origin, `/api/resolve-shortcode` hung for
-/// **76 s** — far past the router's 30 s kill — because the per-attempt budget
+/// **76 s** â€” far past the router's 30 s kill â€” because the per-attempt budget
 /// bounded each bot and never the walk.
 pub async fn resolve_shortcode_concurrent(short_code: &str, candidates: &[String]) -> Value {
     match tokio::time::timeout(
@@ -1120,13 +1266,13 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
     // request has to ask. This used to start at `pick_pool_bot()`, which
     // round-robins: consecutive resolves of the same code each picked a different
     // bot and each missed the row the previous one had just written. Measured on
-    // 2026-10-26 against a fresh cache — one code, three requests, **three
+    // 2026-10-26 against a fresh cache â€” one code, three requests, **three
     // different file_ids** in 468/159/13632 ms, while the same code with the
     // active bot pinned answered the IDENTICAL id in 5 ms and 3 ms.
     //
     // So: explicit candidates first (a caller that names bots owns the order),
-    // then the ACTIVE bot — what the single-bot path and every `/stream` already
-    // use — and only then the pool rotation as fallback.
+    // then the ACTIVE bot â€” what the single-bot path and every `/stream` already
+    // use â€” and only then the pool rotation as fallback.
     let mut bots: Vec<String> = Vec::new();
     for c in candidates {
         let c = c.trim();
@@ -1175,7 +1321,7 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
         //
         // MEASURED 2026-11-22 against an always-busy origin (tools/stub_origin.mjs,
         // FD_WP_API_BASE): ONE /api/download produced 7 `/resolve-file` calls across
-        // four bots and took **20.0 s** to answer 503 — and the walk had not
+        // four bots and took **20.0 s** to answer 503 â€” and the walk had not
         // finished the pool. Breaking here leaves the caller's existing
         // `503 ORIGIN_BUSY + Retry-After` answer, ~5 s sooner, with 2 calls.
         if busy {
@@ -1254,7 +1400,7 @@ fn chunk_codes(codes: Vec<String>) -> Vec<Vec<String>> {
 /// relays inline (main.php:5515). `/resolve-file` is a different animal: it takes
 /// a 15 s `tgfile_relay_lock_{bot}_{code}` and runs a real bot-to-bot media relay
 /// (core-files.php:3685), so a per-code fallback here converts one cheap request
-/// into N expensive ones — measured on a phone as a 285-code warm turning into 285
+/// into N expensive ones â€” measured on a phone as a 285-code warm turning into 285
 /// consecutive HTTP 503s that starved the user's own Play.
 ///
 /// `allow_singles` therefore defaults OFF for every prefetch path. It exists for
@@ -1299,10 +1445,10 @@ pub async fn resolve_shortcodes_batch_ext(
         bot_id.trim().to_string()
     };
 
-    // ── Request coalescing + client-side memo ────────────────────────────────
+    // â”€â”€ Request coalescing + client-side memo â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // The memo key is order-independent, so two callers that walk the same list
     // differently still share one origin request. The lock makes the SECOND
-    // caller wait for the first instead of firing its own — the standard
+    // caller wait for the first instead of firing its own â€” the standard
     // single-flight arrangement, and the only thing that stops a browse burst
     // (several tabs, or one tab re-opened) from multiplying the request count.
     let memo_key = batch_memo_key(&codes, &effective);
@@ -1359,8 +1505,8 @@ pub async fn resolve_shortcodes_batch_ext(
                 out.insert(code.clone(), row.clone());
                 if has_id(row) && !effective.is_empty() {
                     // The batch row now carries the SAME shape as a single resolve
-                    // — title, mime, extension, file_size, file_type, performer,
-                    // duration (main.php:5820) — so persisting it is what makes
+                    // â€” title, mime, extension, file_size, file_type, performer,
+                    // duration (main.php:5820) â€” so persisting it is what makes
                     // `cached_duration()`/`cached_part()` work on the next list
                     // open without a second round trip.
                     let mut merged = resolve_shortcode_cached(code, &effective)
@@ -1388,7 +1534,7 @@ pub async fn resolve_shortcodes_batch_ext(
             }
             let Some(row) = out.get(code) else {
                 // The origin did not answer for this code at all (truncated list,
-                // dropped chunk) — that is not evidence of absence, but it is also
+                // dropped chunk) â€” that is not evidence of absence, but it is also
                 // not something the batch can fix. Leave it for the Play.
                 continue;
             };
@@ -1455,8 +1601,8 @@ pub async fn resolve_shortcodes_batch_ext(
 ///
 /// The TDLib app keeps `resolveCooldownUntilMs` for exactly this reason: opening a
 /// catalog page fires 24 prefetches at once, and before this gate the device logged
-/// `[Resolve] upstream rate limit — pausing resolves for 5s` AND `[PostFiles] page 0
-/// failed: timeout` **in the same second** — the prefetches were the load that
+/// `[Resolve] upstream rate limit â€” pausing resolves for 5s` AND `[PostFiles] page 0
+/// failed: timeout` **in the same second** â€” the prefetches were the load that
 /// tripped the limiter. Prefetchers consult this before adding work.
 pub fn resolve_cooldown_remaining_sec() -> i64 {
     // Was `resolve_cooldown.marker` (mtime + a number in the file = two syscalls on
@@ -1505,10 +1651,10 @@ fn note_resolve_rate_limit(msg: &str) -> bool {
 /// `bot_id`, and the background drain that is supposed to finish the job is
 /// `disabled` + inactive on the box, so a queued code never becomes a row. The
 /// only thing that creates a lane's row is a resolve addressed to that lane's
-/// bot, which is what this does — ahead of time, for the codes at the top of the
+/// bot, which is what this does â€” ahead of time, for the codes at the top of the
 /// list (the ones a viewer actually taps).
 ///
-/// Small on purpose: every code × lane is one origin mint (a Telegram send on the
+/// Small on purpose: every code Ã— lane is one origin mint (a Telegram send on the
 /// origin's side), so this trades list-time work for play-time latency and must
 /// stay a handful, not a list. `0` disables the pass.
 pub fn lane_warm_code_cap() -> usize {
@@ -1548,10 +1694,10 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
 ///
 /// ONE batch request per lane, not one `/resolve-file` relay per (code, lane).
 /// The relay form was measured at 15 s per code with a 250 ms gap between them,
-/// so seven lanes × three codes was ~a minute of origin relays contending with
+/// so seven lanes Ã— three codes was ~a minute of origin relays contending with
 /// live streams for the same per-bot lock. `/resolve-files` answers the rows the
 /// lane already has and parks the rest in the origin's own paced queue, which is
-/// exactly the work this pass wants — and it costs a request, not a send.
+/// exactly the work this pass wants â€” and it costs a request, not a send.
 pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     let cap = lane_warm_code_cap();
     if cap == 0 {
@@ -1614,7 +1760,7 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
 /// `fd_prewarm_streams_batch()` (backend.php:3701) and the Kotlin twin.
 ///
 /// A stream list is built from file METADATA only; the Bot API `file_id` is
-/// resolved later, when the player asks for bytes — so the first Play paid a
+/// resolved later, when the player asks for bytes â€” so the first Play paid a
 /// 1-3 s resolve. This warms every short code of the list that is not already
 /// cached, in the BACKGROUND, so Play on a title you just browsed is instant.
 /// Never blocks the response and never fails it: a resolve error is only logged.
@@ -1624,13 +1770,13 @@ pub fn prewarm_streams_batch(codes: Vec<String>, bot_id: &str, context: &str) ->
     prewarm_streams_batch_limited(codes, bot_id, context, 12)
 }
 
-/// Formerly "how many codes one prewarm may resolve" — now historical.
+/// Formerly "how many codes one prewarm may resolve" â€” now historical.
 ///
 /// The measurement behind it is still true: warming a 285-code movie list turned
 /// into 285 separate `/resolve-file` calls, every one **HTTP 503** ("server busy
 /// resolving file"), starving the user's own Play (11.7 s to first byte). But the
 /// conclusion drawn from it was wrong. The 503 storm came from the **per-code
-/// `/resolve-file` fallback**, not from asking about many codes — and capping the
+/// `/resolve-file` fallback**, not from asking about many codes â€” and capping the
 /// pass at 12 only hid that while leaving every other code permanently cold.
 ///
 /// Both halves are fixed properly now: the fallback is gone from every prefetch
@@ -1685,7 +1831,7 @@ pub fn prewarm_streams_batch_limited(
     // that queue and left 273 permanently cold, while the pass itself was what
     // fell through to the expensive `/resolve-file` relay. The per-REQUEST bound
     // that actually matters lives in `chunk_codes()` ([`BATCH_CHUNK`] = 50); the
-    // SIZE cap is gone (2026-11-30) — a 100-row film list carries 216 codes
+    // SIZE cap is gone (2026-11-30) â€” a 100-row film list carries 216 codes
     // (joined/split rows hold several each), and truncating the pass to 40 threw
     // 176 of them away before the origin ever saw them.
     //
@@ -1693,7 +1839,7 @@ pub fn prewarm_streams_batch_limited(
     let _ = limit;
     let before = missing.len();
     if before > 100 {
-        // Informational only — nothing is dropped. Keeps the "why is this request
+        // Informational only â€” nothing is dropped. Keeps the "why is this request
         // taking 2 s" question answerable from one log line.
         log(
             "prewarm is sending a very large pass",
@@ -1732,7 +1878,7 @@ pub fn prewarm_streams_batch_limited(
         let res = warmup_resolve_batch(&missing, &effective).await;
         // ONLY a proven absence suppresses a retry. A code the origin merely
         // QUEUED ("Deferred (warmup paced)" / "Enqueued for background warmup") is
-        // in flight and must stay retryable — suppressing it for the miss TTL is
+        // in flight and must stay retryable â€” suppressing it for the miss TTL is
         // how the one row a viewer taps stayed cold.
         for code in &res.failed_codes {
             cache::put(
@@ -1745,7 +1891,7 @@ pub fn prewarm_streams_batch_limited(
         }
         // `suppressed_for_secs` is only meaningful when something was actually
         // suppressed. Reporting it unconditionally made a wholly-queued pass read
-        // as "5 codes suppressed for 60 s" when in fact ZERO were — the exact
+        // as "5 codes suppressed for 60 s" when in fact ZERO were â€” the exact
         // misreading that hid the queued-vs-missing bug in the first place.
         let ctx_label = ctx.clone();
         let mut ctx = serde_json::json!({
@@ -1762,7 +1908,7 @@ pub fn prewarm_streams_batch_limited(
         // Then the LANE bots. The pass above warmed the bot that rendered the
         // list; every lane bot still has no row for these codes, so its first
         // Play mint exceeds the body's 6 s lane-setup window and the lane is
-        // dropped (`wanted: 6`, `lanes: 1`, 8.3 s TTFB — measured). This is the
+        // dropped (`wanted: 6`, `lanes: 1`, 8.3 s TTFB â€” measured). This is the
         // only place the work can happen: the origin's own warm queue is a
         // disabled service, and its batch endpoint warms a single bot_id.
         let targets = lane_warm_targets(&effective);
@@ -1812,7 +1958,7 @@ pub struct WarmupResult {
 
 /// `fd_warmup_resolve_batch()`: resolve and PERSIST so the next Play is instant.
 ///
-/// Prefetch ONLY — it never calls `/resolve-file`. Anything the batch endpoint
+/// Prefetch ONLY â€” it never calls `/resolve-file`. Anything the batch endpoint
 /// could not answer is already in the origin's queue by the time this returns.
 pub async fn warmup_resolve_batch(short_codes: &[String], bot_id: &str) -> WarmupResult {
     let mut seen: HashSet<String> = HashSet::new();
@@ -1836,7 +1982,7 @@ pub async fn warmup_resolve_batch(short_codes: &[String], bot_id: &str) -> Warmu
             Some(row) if has_id(row) => resolved += 1,
             Some(row) if is_pending_row(row) => pending_codes.push(code.clone()),
             // No row at all = the origin did not speak about this code (dropped
-            // chunk / truncated list / 504). That is "unknown", not "absent" — do
+            // chunk / truncated list / 504). That is "unknown", not "absent" â€” do
             // not suppress it, the next pass will ask again.
             None => unknown_codes.push(code.clone()),
             Some(_) => failed_codes.push(code.clone()),
@@ -1872,7 +2018,7 @@ mod tests {
     use super::*;
 
     /// No lane registry is published in a test binary, so the lane warm-up pass
-    /// must collapse to the bot that already rendered the list — never to nothing,
+    /// must collapse to the bot that already rendered the list â€” never to nothing,
     /// and never to a phantom bot.
     #[test]
     fn lane_warm_targets_keep_only_bots_that_can_serve() {
@@ -1991,11 +2137,12 @@ mod tests {
             refresh_rungs("rungA", "botA", None, false).is_empty(),
             "an origin that is down leaves nothing local to try"
         );
-        // The caller's id alone: cached, then fresh, then that id as the fallback, so an
-        // origin that ignores both costs two calls and loses nothing.
+        // The caller's id alone: the READ first (it can renew the reference without
+        // sending anything), then cached, then fresh, then that id as the fallback.
         assert_eq!(
             refresh_rungs("rungA", "botA", Some("caller-held"), true),
             vec![
+                Refresh::Read("caller-held".into()),
                 Refresh::OriginCached,
                 Refresh::OriginFresh,
                 Refresh::Local("caller-held".into(), "caller_id")
@@ -2008,15 +2155,16 @@ mod tests {
         );
     }
 
-    /// An id THIS process minted goes first (the bot can always address it), and it
-    /// is never re-sent a second time as the caller's id: one refused send is
-    /// Telegram's verdict on that id.
+    /// An id THIS process minted goes before the caller's, and it is never re-sent a
+    /// second time as the caller's id: one refused send is Telegram's verdict on that
+    /// id. The READ still leads both, because it is the only rung that sends nothing.
     #[test]
-    fn a_live_mint_is_tried_first_and_never_re_sent_as_the_callers_id() {
+    fn a_live_mint_never_forgets_that_it_was_already_sent() {
         crate::mint::seed_minted("rungB", "botB", "minted-live");
         assert_eq!(
             refresh_rungs("rungB", "botB", Some("minted-live"), true),
             vec![
+                Refresh::Read("minted-live".into()),
                 Refresh::Local("minted-live".into(), "minted_id"),
                 Refresh::OriginCached,
                 Refresh::OriginFresh
@@ -2026,6 +2174,7 @@ mod tests {
         assert_eq!(
             refresh_rungs("rungB", "botB", Some("caller-held"), true),
             vec![
+                Refresh::Read("caller-held".into()),
                 Refresh::Local("minted-live".into(), "minted_id"),
                 Refresh::OriginCached,
                 Refresh::OriginFresh,
@@ -2035,10 +2184,27 @@ mod tests {
         assert_eq!(
             refresh_rungs("rungB", "botB", Some("caller-held"), false),
             vec![
+                Refresh::Read("caller-held".into()),
                 Refresh::Local("minted-live".into(), "minted_id"),
                 Refresh::Local("caller-held".into(), "caller_id")
             ],
-            "both local rungs still run with the origin down - a play can recover"
+            "the read and both local rungs still run with the origin down - a play can recover"
+        );
+    }
+
+    /// The READ leads, and it exists only when there is an id to rebuild from: with no
+    /// id at all there is no document to read, and the ladder must not invent one.
+    #[test]
+    fn a_refused_reference_is_re_read_before_anything_is_sent() {
+        assert_eq!(
+            refresh_rungs("rungC", "botC", Some("refused-id"), true).first(),
+            Some(&Refresh::Read("refused-id".into()))
+        );
+        assert!(
+            !refresh_rungs("rungC", "botC", None, true)
+                .iter()
+                .any(|r| matches!(r, Refresh::Read(_))),
+            "no id in hand - nothing to read"
         );
     }
 
@@ -2062,6 +2228,20 @@ mod tests {
         assert_eq!(fresh_id(&tmp, None).as_deref(), Ok("fresh-tmp"));
     }
 
+    /// `fresh=1` can answer with a MESSAGE instead of an id. That answer is neither a
+    /// miss nor an id: `fresh_id` must keep rejecting it (there is nothing to send),
+    /// and the rung routes it to `mint::renew_from_message` instead.
+    #[test]
+    fn a_use_message_id_answer_is_a_read_not_an_id() {
+        let body = serde_json::json!({
+            "ok": 1, "use_message_id": 1, "src_message_id": 2515, "src_peer_id": 8903291273i64
+        });
+        assert!(reads_message(&body));
+        assert_eq!(fresh_id(&body, Some("held")), Err("no_id"));
+        assert!(!reads_message(&serde_json::json!({"ok": 1, "file_id_mt": "x"})));
+        assert!(!reads_message(&serde_json::json!({"ok": 1, "use_message_id": 1, "src_message_id": 0})));
+    }
+
     /// A tmp-only mint has to be normalised, or the byte path (`download::id_of`,
     /// which reads `file_id_mt` then `file_id`) sees "no id" and re-resolves a code
     /// the origin just answered.
@@ -2081,7 +2261,7 @@ mod tests {
         );
     }
 
-    /// The origin NEVER relays inside `/resolve-files` — it parks the code in its
+    /// The origin NEVER relays inside `/resolve-files` â€” it parks the code in its
     /// own paced queue and says so. Both of those wordings must read as "queued",
     /// because the alternative is a `/resolve-file` relay that fights the drain for
     /// the same per-code lock and answers 503 to the user's own Play.
@@ -2113,7 +2293,7 @@ mod tests {
 
     /// The origin silently drops everything past 50 codes
     /// (`array_slice($short_codes, 0, 50)`, main.php:5553), so a chunk must never
-    /// exceed that — a bigger one would look answered while half the list vanished.
+    /// exceed that â€” a bigger one would look answered while half the list vanished.
     #[test]
     fn a_batch_chunk_never_exceeds_the_origin_cap() {
         assert_eq!(BATCH_CHUNK, 50);

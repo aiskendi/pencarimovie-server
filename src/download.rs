@@ -137,15 +137,15 @@ impl Drop for ActivityGuard {
 /// resolve finishes in ~1-3 s.
 ///
 /// The budget REFRESHES when an attempt makes progress (a re-resolve returned a
-/// new `file_id`, or an alternate bot was found) â€” see `hard_deadline` below.
+/// new `file_id`, or an alternate bot was found) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see `hard_deadline` below.
 const PREFLIGHT_BUDGET_SECS: u64 = 20;
 
 /// How long ONE resolve may take inside the download pre-flight.
 ///
 /// The origin answers a busy relay with `503 {"retry_after":5}`, and every
 /// `resolve-file` call is allowed 15 s by the shared HTTP helper. Two of those
-/// back to back is 30 s of a first byte the player has already given up on â€”
-/// MEASURED 2026-11-09 on `R1kYa6` (TUIDE Â· SUN KISS): two ranges answered `503`
+/// back to back is 30 s of a first byte the player has already given up on ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
+/// MEASURED 2026-11-09 on `R1kYa6` (TUIDE Ãƒâ€šÃ‚Â· SUN KISS): two ranges answered `503`
 /// after **36 s** and **24 s**, carrying `retry_after:5` in the answer they
 /// eventually got, i.e. the client was told to retry in five seconds half a
 /// minute late. A resolve that needs longer than this is the origin being busy,
@@ -168,22 +168,22 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// 2026-11-28: 45 -> 25. 45 sits ABOVE the 30 s a PaaS router allows (Heroku answers
 /// H12 to a request that has produced nothing by then), so the cap could never protect
 /// the thing it was named for: a slow resolve chain ran to 50 s and the router killed
-/// the connection with no body at all — a broken install that looks like a dead file.
+/// the connection with no body at all Ã¢â‚¬â€ a broken install that looks like a dead file.
 /// Keeping the ceiling under 30 s means the handler always gets to answer with the
 /// retryable 503 instead. The same bound is what
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
-const PREFLIGHT_HARD_CAP_SECS: u64 = 8;    // 5 s left ~40% of cold taps answering 503 at the cap; 8 s covers the observed 2.7-4.0 s preflight with margin, without the old 14 s tax
+const PREFLIGHT_HARD_CAP_SECS: u64 = 16;    // 2026-11-30: 8 -> 16. A cold relay mint measured 12-20 s tonight, so an 8 s ceiling GUARANTEED `503 ORIGIN_BUSY` for exactly the codes the origin was still working on. 16 covers the common case and stays under the 30 s router limit.
 
 /// How long the first byte WAITS for a retryable origin condition instead of
 /// answering the player with a hard 503.
 ///
 /// A player does not retry: Stremio/Nuvio get one status and show "stream error".
-/// The origin gate and a busy relay are transient by construction — one slow
+/// The origin gate and a busy relay are transient by construction Ã¢â‚¬â€ one slow
 /// resolve armed a 45 s gate, and the next Play for an unrelated code answered
 /// `503 ORIGIN_BUSY` in 46 ms and broke the title. So the download path clears the
 /// gate for a probe and waits out `retry_after` inside this budget, which still
 /// fits under the 25 s pre-flight ceiling (and the PaaS router's 30 s).
-const PREFLIGHT_PATIENT_SECS: u64 = 8;
+const PREFLIGHT_PATIENT_SECS: u64 = 15;   // 2026-11-30: 8 -> 15, so the wait covers a 12-15 s relay instead of failing the player at the cap.
 
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {
@@ -199,9 +199,9 @@ fn id_of(v: &Value) -> String {
 ///
 /// A split window holds a `DocTarget`, not a `file_id` string, so this is where the
 /// "id the caller already holds" comes from when the reference-expired ladder
-/// refreshes it (CHANGE 1: the local re-send gets this id as its LAST rung â€” the
+/// refreshes it (CHANGE 1: the local re-send gets this id as its LAST rung ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
 /// origin's `fresh=1` mint and its forced re-mint are issued only when no local rung
-/// produced one). Empty when the cache has no usable row â€” the local send is then
+/// produced one). Empty when the cache has no usable row ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the local send is then
 /// simply not attempted.
 fn held_id(short_code: &str, bot_id: &str) -> String {
     resolve_shortcode_cached(short_code, bot_id)
@@ -215,10 +215,10 @@ fn held_id(short_code: &str, bot_id: &str) -> String {
 /// (~2.5 s at the throughput a phone sees), which reads as buffering after a
 /// seek. 512 KB halves that wait and still costs exactly the SAME two parts for
 /// window 0 (512 KB prime + 512 KB remainder), so steady-state throughput is
-/// untouched â€” 256 KB was one part more per window 0 for no extra benefit.
+/// untouched ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â 256 KB was one part more per window 0 for no extra benefit.
 const PRIME_BYTES: u64 = 512 * 1024;
 
-/// `(skip0, prime_want)` â€” how much to pull from `aligned` so a body that must
+/// `(skip0, prime_want)` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â how much to pull from `aligned` so a body that must
 /// start at `start` can be produced.
 ///
 /// `aligned` sits up to 1 MB BELOW `start`, so priming with just `prime` bytes
@@ -239,12 +239,12 @@ fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u
     let prime = total.min(PRIME_BYTES);
     let skip0 = start.saturating_sub(aligned);
 
-    // Round the head up to a whole part (`MAX_CHUNK`, 512 KB â€” the largest part
+    // Round the head up to a whole part (`MAX_CHUNK`, 512 KB ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the largest part
     // grammers' parser can accept), then never beyond one 1 MB block.
     //
     // This is not cosmetic. `plan_limit()` can only pick a big part when the
     // position DIVIDES by it, so a head that ends on an arbitrary offset leaves
-    // the next window at an offset only 4 KB can divide â€” and that window is then
+    // the next window at an offset only 4 KB can divide ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and that window is then
     // fetched as 128-256 tiny parts instead of one. Measured on a seek
     // (`start = aligned + 1`, 8 MB): **245 KB/s**, against 2.9 MB/s for the same
     // request one byte earlier. Rounding the head keeps every following window at
@@ -261,8 +261,8 @@ fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u
     let head_end = skip0.saturating_add(prime);
     // A SHORT RANGE GETS ONLY WHAT IT ASKED FOR.
     //
-    // A player's first request is a container sniff â€” BitChord sends
-    // `bytes=0-65535` â€” and rounding that up to a whole 512 KB part made it cost
+    // A player's first request is a container sniff ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â BitChord sends
+    // `bytes=0-65535` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and rounding that up to a whole 512 KB part made it cost
     // eight times the data and hold a part permit eight times as long, on an
     // uplink where that is the difference between a first byte and a stall.
     // MadelineProto shrinks its part the same way for short ranges, in
@@ -286,7 +286,7 @@ fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u
     (skip0, want)
 }
 
-/* â”€â”€ learned per-bot part window â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ learned per-bot part window ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 /// A LEARNED ceiling on concurrent `upload.getFile` parts for ONE bot.
 ///
@@ -302,7 +302,7 @@ fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u
 ///
 /// Nothing was queueing for a permit, so the wait was not contention: the
 /// session already had too many file requests outstanding and the DC had stopped
-/// answering. The fix is the one MadelineProto shipped for the same bug â€” a
+/// answering. The fix is the one MadelineProto shipped for the same bug ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a
 /// window per bot that starts at the two requests a media socket carries, HALVES
 /// on every rejection (a stalled part, a dropped socket, a `FLOOD_WAIT`, a
 /// `-429`) and GROWS by one per full window of answers while requests are
@@ -313,30 +313,51 @@ fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u
 /// queue and the clock) lives in [`file_window_slot()`], so this arithmetic is
 /// testable without a bot and without a clock.
 struct FileWindow {
-    limit: u32,
+    /// The learned ceiling, as MadelineProto keeps it: a FLOAT
+    /// (`DataCenterConnection::$fileWindow`), not an integer.
+    ///
+    /// The type is load-bearing. Its growth is `window += 1/window` per window of
+    /// answers, so the ceiling climbs 1.0 Ã¢â€ â€™ 2.0 Ã¢â€ â€™ 2.5 Ã¢â€ â€™ 2.9 Ã¢â€ â€™ 3.3 Ã¢â‚¬Â¦ and only
+    /// crosses an integer after several windows. With an integer `+= 1` (what
+    /// this used to be) the window reached the DC's whole tolerance in ~20 s Ã¢â‚¬â€
+    /// measured in the operator's own logs, `2 Ã¢â€ â€™ 20` in 17 s Ã¢â‚¬â€ and a streaming
+    /// body then owned every part the DC would take, so a seek's first byte
+    /// timed out on the wire with all local permits free.
+    window: f32,
     in_flight: u32,
     answers_since_grow: u32,
+    /// Answers since the window was last halved: MP's
+    /// `$fileAnswersSinceDecrease`, its guard against one burst of rejections
+    /// collapsing the window in a single tick.
+    answers_since_decrease: f32,
     /// `min(FILE_WINDOW_MAX, --inflight)` for this process. A field and not a
     /// constant so `--inflight 1` is never exceeded even on paper.
     cap: u32,
+    /// Last moment this window MOVED: a slot taken, a slot returned, an answer
+    /// or a rejection. A full window that has not moved for
+    /// [`FILE_WINDOW_STUCK_SECS`] is holding parts that are never coming back,
+    /// and the only thing that can free it is [`FileWindow::reset_stuck`].
+    last_progress: std::time::Instant,
 }
 
-/// Where a bot's window starts: one media socket, two file requests â€” the shape
-/// MadelineProto gives `upload.getFile`.
-const FILE_WINDOW_START: u32 = 2;
+/// Where a bot's window starts: MadelineProto's `$fileWindow = 1.0`.
+const FILE_WINDOW_START: f32 = 1.0;
 
 /// The window's ceiling when this process has published no Telegram pool at all
 /// (a unit test, a probe). A live process bounds it at `workers x inflight`
-/// instead — see [`file_window_cap()`]; this is NOT a per-bot hard limit.
+/// instead Ã¢â‚¬â€ see [`file_window_cap()`]; this is NOT a per-bot hard limit.
 const FILE_WINDOW_MAX: u32 = 8;
 
 impl FileWindow {
     fn new() -> Self {
         Self {
-            limit: FILE_WINDOW_START,
+            window: FILE_WINDOW_START,
             in_flight: 0,
             answers_since_grow: 0,
+            // INF, like MP: the FIRST rejection is always allowed to halve.
+            answers_since_decrease: f32::INFINITY,
             cap: FILE_WINDOW_MAX,
+            last_progress: std::time::Instant::now(),
         }
     }
 
@@ -354,54 +375,150 @@ impl FileWindow {
         let cap = cap.max(1);
         let mut w = Self::new();
         w.cap = cap;
-        w.limit = FILE_WINDOW_START.min(cap);
+        w.window = FILE_WINDOW_START.min(cap as f32);
         w
     }
 
+    /// The integer ceiling the gates compare against.
+    ///
+    /// Truncating, not rounding, because that is what MP's `(int) $fileWindow`
+    /// does: a window of 2.9 still admits 2 requests, so the fractional part is
+    /// the headroom the next probe needs, not capacity handed out early.
     fn limit(&self) -> u32 {
-        self.limit
+        (self.window as u32).max(1)
     }
 
-    /// Take one part slot. `false` means the learned ceiling is reached â€” the
+    /// Take one part slot. `false` means the learned ceiling is reached ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
     /// caller QUEUES for the next slot, it does not fail the part.
+    ///
+    /// This is the FULL ceiling, and only a pre-flight may use it. A stream's
+    /// read-ahead goes through [`Self::try_acquire_body`], which stops short.
     fn try_acquire(&mut self) -> bool {
-        if self.in_flight >= self.limit {
+        let ceiling = self.limit();
+        self.acquire_within(ceiling)
+    }
+
+    /// Take one slot for a stream BODY: the learned window minus the reserve
+    /// kept free for pre-flights.
+    ///
+    /// WHY the reserve exists. A seek is a new request that needs one part, and
+    /// a read-ahead of twenty against a twenty-part window leaves it nothing to
+    /// take Ã¢â‚¬â€ measured 2026-12-01 on a 1247 MB file: seeks into 40 % and 90 %
+    /// answered `503 UPSTREAM_STALL` after 18 s with `12 of 12 permits free`,
+    /// i.e. every local gate idle and the DC silent because the body already
+    /// held everything it would take. Reserving the last slots is what makes a
+    /// seek's first byte cost one part instead of a timeout, and it does it
+    /// regardless of what `--stream-prefetch` is set to.
+    fn try_acquire_body(&mut self) -> bool {
+        let ceiling = self.body_limit();
+        self.acquire_within(ceiling)
+    }
+
+    fn acquire_within(&mut self, ceiling: u32) -> bool {
+        if self.in_flight >= ceiling {
             return false;
         }
         self.in_flight += 1;
+        self.touch();
         true
+    }
+
+    /// The ceiling a stream body may fill: the window minus a reserve that grows
+    /// with it, so a small learned window is not gutted (at 2 the reserve is
+    /// nothing) while a large one always leaves room for the next request.
+    fn body_limit(&self) -> u32 {
+        let limit = self.limit();
+        let reserve = (limit / 4).min(FILE_WINDOW_PREFLIGHT_RESERVE);
+        limit.saturating_sub(reserve).max(1)
     }
 
     fn release(&mut self) {
         self.in_flight = self.in_flight.saturating_sub(1);
+        self.touch();
     }
 
-    /// One part came back. Grow by one after a FULL window of answers, and only
-    /// while every slot is taken: a fully used window is the evidence that
-    /// demand exceeds the limit, which is the probe TCP makes once per RTT. An
-    /// idle window must not creep upward, or a limit learned under load would
-    /// never be tested again.
+    /// Every change of state goes through here, so [`Self::stuck`] can tell a
+    /// window that is merely FULL from one that is full and not moving.
+    fn touch(&mut self) {
+        self.last_progress = std::time::Instant::now();
+    }
+
+    /// Is this window full AND motionless for `secs`?
+    ///
+    /// The distinction matters because the two look identical from the outside.
+    /// A healthy full window returns a part every few hundred ms, so `release`
+    /// keeps `last_progress` current; a wedged one holds its slots in parts whose
+    /// future was dropped before `Drop` could run, or that are parked on a lock
+    /// outside every timeout, and then NOTHING moves it: not the 30 s part
+    /// timeout (it drops the fetch future, which only RELEASES), not
+    /// [`Self::on_reject`] (no part ever fails), not the pool (a `parts busy`
+    /// answer is not a fault the lane is judged on).
+    fn stuck(&self, secs: u64) -> bool {
+        self.in_flight >= self.body_limit()
+            && self.last_progress.elapsed() >= std::time::Duration::from_secs(secs)
+    }
+
+    /// Free a window that has stopped moving, and back it off the way a
+    /// rejection does.
+    ///
+    /// Zeroing `in_flight` is honest here: nothing it counted can still finish,
+    /// or `last_progress` would have moved. Halving keeps the freed capacity
+    /// from being taken straight back by the same stuck body, which is what made
+    /// the 2026-11-30 stall permanent Ã¢â‚¬â€ the only servable bot's whole window was
+    /// owned by one wedged response, so every retry answered `503 PARTS_BUSY`
+    /// and the player never got a first byte.
+    fn reset_stuck(&mut self) {
+        self.window = (self.window / 2.0).max(1.0);
+        self.in_flight = 0;
+        self.answers_since_grow = 0;
+        self.answers_since_decrease = 0.0;
+        self.touch();
+    }
+
+    /// One part came back. Grow by `1/window` after a FULL window of answers,
+    /// and only while every slot is taken: a fully used window is the evidence
+    /// that demand exceeds the ceiling, which is the probe TCP makes once per
+    /// RTT. An idle window must not creep upward, or a limit learned under load
+    /// would never be tested again.
+    ///
+    /// `1/window`, not one: this is MadelineProto's curve
+    /// (`$fileWindow += 1.0 / $fileWindow`), and the difference is the whole
+    /// point Ã¢â‚¬â€ additive growth reached the DC's entire tolerance in ~20 s, so
+    /// the first response to play owned every part and the next request (a seek)
+    /// waited on silence. Sub-linear growth approaches the real tolerance from
+    /// below and leaves headroom.
     ///
     /// Call this BEFORE [`Self::release`] (the guard in [`file_window_slot()`]
     /// does) so `in_flight` still counts the answer that just landed.
     fn on_answer(&mut self) {
+        self.answers_since_decrease += 1.0;
         self.answers_since_grow = self.answers_since_grow.saturating_add(1);
-        if self.answers_since_grow >= self.limit
-            && self.in_flight >= self.limit
-            && self.limit < self.cap
-        {
-            self.limit += 1;
-            self.answers_since_grow = 0;
+        let limit = self.limit();
+        if self.answers_since_grow >= limit && self.in_flight >= limit && (self.window as u32) < self.cap {
+            let next = (self.window + 1.0 / self.window).min(self.cap as f32);
+            if next > self.window {
+                self.window = next;
+                self.answers_since_grow = 0;
+            }
         }
+        self.touch();
     }
 
     /// The server rejected a part (a stall, a dropped socket, a `FLOOD_WAIT`).
-    /// Halve with a floor of one, and reset the growth count: the next window
-    /// must be earned against the NEW limit, not resumed from a count that
-    /// belonged to the old one.
+    ///
+    /// MP's `decreaseFileWindow()`: `max(1, min(window, in_flight) / 2)`, and
+    /// **at most once per window of answers**. The rate limit matters Ã¢â‚¬â€ without
+    /// it a burst of twenty rejections (one per part that was already out) drove
+    /// the ceiling to 1 in a single tick and the stream crawled back up from
+    /// there.
     fn on_reject(&mut self) {
-        self.limit = (self.limit / 2).max(1);
         self.answers_since_grow = 0;
+        if self.answers_since_decrease >= self.window {
+            let held = self.in_flight as f32;
+            self.window = (self.window.min(held) / 2.0).max(1.0);
+            self.answers_since_decrease = 0.0;
+        }
+        self.touch();
     }
 }
 
@@ -459,7 +576,7 @@ fn file_window_cap_for(bot_id: &str) -> u32 {
     // every stream while one response measured ~0.5 MB/s: the window, not the bot,
     // was the ceiling.
     //
-    // The small START and the halving on a reject are untouched — they are what
+    // The small START and the halving on a reject are untouched Ã¢â‚¬â€ they are what
     // keeps a bad DC from being overrun while the window learns.
     let Some(pool) = crate::lanes::pool_for_bot(bot_id) else {
         return FILE_WINDOW_MAX;
@@ -473,7 +590,10 @@ fn window_cap_from(workers: usize, inflight: usize) -> u32 {
     workers.saturating_mul(inflight).clamp(1, u32::MAX as usize) as u32
 }
 
-fn file_window_try(key: &str) -> bool {
+/// `body = true` takes a slot under the RESERVED ceiling (a stream's read-ahead);
+/// `body = false` takes it under the full learned window (a pre-flight, which is
+/// the one request that must never be starved by read-ahead).
+fn file_window_try(key: &str, body: bool) -> bool {
     let mut map = file_windows();
     if !map.contains_key(key) {
         if map.len() >= FILE_WINDOW_BOTS {
@@ -485,7 +605,13 @@ fn file_window_try(key: &str) -> bool {
         map.insert(key.to_string(), FileWindow::with_cap(file_window_cap_for(key)));
     }
     match map.get_mut(key) {
-        Some(w) => w.try_acquire(),
+        Some(w) => {
+            if body {
+                w.try_acquire_body()
+            } else {
+                w.try_acquire()
+            }
+        }
         None => false,
     }
 }
@@ -535,13 +661,51 @@ fn file_window_state(bot_id: &str) -> String {
     }
 }
 
+/// How long a FULL window may sit without moving before it is declared wedged.
+///
+/// Shorter than [`PRIME_GATE_WAIT_SECS`] (12 s) on purpose: the waiter that finds
+/// a wedged window has to be able to heal it INSIDE its own wait, or the heal
+/// lands after the `503` it exists to prevent. A healthy full window returns a
+/// part every few hundred milliseconds Ã¢â‚¬â€ measured p50 part time on this install
+/// is 0.3Ã¢â‚¬â€œ1.5 s per lane Ã¢â‚¬â€ so ten seconds of silence cannot be a slow pipe.
+pub const FILE_WINDOW_STUCK_SECS: u64 = 10;
+
+/// Slots at the top of the learned window that a stream BODY may not take, kept
+/// for pre-flights.
+///
+/// A seek is a fresh request that needs exactly one part, and one response's
+/// read-ahead will happily hold the entire window. MEASURED 2026-12-01 on a
+/// 1247 MB file, body streaming at 4–5 MB/s: seeking to 40 % and 90 % answered
+/// `503 UPSTREAM_STALL` after 18 s with `12 of 12 permits free` — every local
+/// gate idle, the DC silent because the body held everything it would take.
+/// Two slots is enough for a prime (one part, or two when it splits) and costs a
+/// large window 10 % of its capacity.
+const FILE_WINDOW_PREFLIGHT_RESERVE: u32 = 2;
+
+/// Free a wedged window. `Some((held, limit_from, limit_to))` when it reset.
+///
+/// Re-checks under the same lock that mutates, so two waiters that both saw the
+/// window stuck cannot halve it twice: the first reset touches `last_progress`,
+/// and the second finds a window that is no longer stuck.
+fn file_window_reset_stuck(key: &str) -> Option<(u32, u32, u32)> {
+    let mut map = file_windows();
+    let w = map.get_mut(&file_window_key(key))?;
+    if !w.stuck(FILE_WINDOW_STUCK_SECS) {
+        return None;
+    }
+    let held = w.in_flight;
+    let was = w.limit();
+    w.reset_stuck();
+    Some((held, was, w.limit()))
+}
+
 /// A held part slot. Releases on drop, INCLUDING when the fetch future is
 /// dropped mid-flight (the pre-flight's 12 s timeout, a cancelled body): a slot
 /// that leaked would shrink the window forever.
 struct FileWindowSlot(String);
 
 impl FileWindowSlot {
-    /// Record the answer BEFORE the slot is returned â€” see [`FileWindow::on_answer`].
+    /// Record the answer BEFORE the slot is returned ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`FileWindow::on_answer`].
     fn answered(&self) {
         file_window_answer(&self.0);
     }
@@ -565,7 +729,7 @@ impl Drop for FileWindowSlot {
 /// [`FileWindowSlot`], including on cancellation.
 async fn file_window_slot(bot_id: &str) -> FileWindowSlot {
     let key = file_window_key(bot_id);
-    let _ = file_window_queue(&key, None).await;
+    let _ = file_window_queue(&key, None, true).await;
     FileWindowSlot(key)
 }
 
@@ -577,16 +741,37 @@ async fn file_window_slot_within(
     wait: std::time::Duration,
 ) -> Option<FileWindowSlot> {
     let key = file_window_key(bot_id);
-    file_window_queue(&key, Some(wait))
+    file_window_queue(&key, Some(wait), false)
         .await
         .then(|| FileWindowSlot(key))
 }
 
-async fn file_window_queue(key: &str, wait: Option<std::time::Duration>) -> bool {
+async fn file_window_queue(key: &str, wait: Option<std::time::Duration>, body: bool) -> bool {
     let started = std::time::Instant::now();
     loop {
-        if file_window_try(key) {
+        if file_window_try(key, body) {
             return true;
+        }
+        // A window that is FULL and not moving is not slow, it is lost Ã¢â‚¬â€ and
+        // nothing else in the engine can tell: a busy pool never returns an
+        // error, so no rejection halves it; the 30 s part timeout drops the
+        // fetch future, which only RELEASES; and `parts busy` is deliberately
+        // not a fault the lane is judged on (`stall_needs_reconnect`). MEASURED
+        // 2026-11-30: `20 of 20 in flight` for 15 minutes on the only servable
+        // bot, every player retry answered `503 PARTS_BUSY`, and the process
+        // could not recover without a restart. This is that recovery.
+        if let Some((held, was, now)) = file_window_reset_stuck(key) {
+            log(
+                "part window was wedged - reset it",
+                &serde_json::json!({
+                    "bot_id": key,
+                    "held": held,
+                    "limit_from": was,
+                    "limit_to": now,
+                    "quiet_s": FILE_WINDOW_STUCK_SECS,
+                }),
+            );
+            continue;
         }
         if let Some(wait) = wait {
             if started.elapsed() >= wait {
@@ -648,11 +833,11 @@ async fn fetch_prime_gated(
     // connection and `fetch_range_core` waits for a permit FOREVER ("requests
     // queue, they never fail").
     //
-    // MEASURED 2026-11-08 19:33â€“19:34 UTC on v31: 31 of 100 `/api/download`
+    // MEASURED 2026-11-08 19:33ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“19:34 UTC on v31: 31 of 100 `/api/download`
     // requests were killed by Heroku's router at 30 s (`H12`) and **8 of those
-    // 31 were music** â€” `The.Weeknd.Out.of.Time.flac` (49 MB),
+    // 31 were music** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â `The.Weeknd.Out.of.Time.flac` (49 MB),
     // `04.BIRDS.OF.A.FEATHER.Explicit.flac` (41 MB), `PinkPantheress.Illegal.flac`
-    // and others â€” while the dyno's 32 parts were all streaming something else.
+    // and others ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â while the dyno's 32 parts were all streaming something else.
     // A queued first byte has to become a fast, retryable answer instead of a
     // 30 s hang the router turns into a 503 the player cannot retry.
     let started = std::time::Instant::now();
@@ -660,7 +845,7 @@ async fn fetch_prime_gated(
     //
     // A part queued behind our own learned limit has not touched the wire, so it
     // must not be reported as a stalled part: that would rotate a healthy socket
-    // AND halve the window â€” feeding the stall it was mistaken for. Waiting for
+    // AND halve the window ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â feeding the stall it was mistaken for. Waiting for
     // a slot therefore has its own answer, `parts busy`, which the caller already
     // knows to wait out, and its own bounded window.
     let Some(window_slot) =
@@ -689,7 +874,7 @@ async fn fetch_prime_gated(
         // discriminator, and it has to be read there, not guessed afterwards.
         //
         // `free == 0` is genuine contention: every permit is held, so the request
-        // really did queue for one. `free > 0` is the opposite â€” the pool was idle
+        // really did queue for one. `free > 0` is the opposite ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the pool was idle
         // and some PART never came back. The 2026-11-13 phone log finally showed
         // that directly: `gate_free: 12` printed next to `Connection reset by peer
         // (os error 104)` and `Timeout (-503)` on DC3, i.e. the wire, not the pool.
@@ -729,12 +914,26 @@ async fn fetch_prime_gated(
     result
 }
 
+/// The error a part's OWN deadline produces.
+///
+/// `transport: true` is what makes it retryable in the body ladder AND what makes
+/// [`window_rejects`] halve the window and park the connection Ã¢â‚¬â€ the two learners
+/// that used to be blind to a 30 s stall, because the deadline wrapped the call
+/// and the dropped future only released its slot.
+fn part_timeout_error() -> crate::telegram::GramErr {
+    crate::telegram::GramErr {
+        message: format!("part timed out after {PART_FETCH_TIMEOUT_SECS}s"),
+        transport: true,
+        ..Default::default()
+    }
+}
+
 /// One part fetch under the bot's learned window.
 ///
 /// This is the only way a body part is issued on the download paths below: the
 /// `--inflight` gate still bounds parts per CONNECTION exactly as before, and the
 /// window adds the per-BOT ceiling the DC actually measures. The result is
-/// returned unchanged â€” every caller's retry ladder (file reference, transport,
+/// returned unchanged ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â every caller's retry ladder (file reference, transport,
 /// busy) stays as it is; only the window learns from it.
 ///
 /// The window slot is taken BEFORE the connection permit, so a part waiting on
@@ -748,11 +947,54 @@ async fn fetch_part_windowed(
     want: u64,
 ) -> Result<Vec<u8>, crate::telegram::GramErr> {
     let window_slot = file_window_slot(bot_id).await;
-    let (client, gate) = entry.pick_slot();
-    let result = crate::telegram::fetch_range_gated(&client, gate.as_ref(), target, pos, want).await;
+    let (slot, client, gate) = entry.pick_slot_indexed();
+    let fetch = crate::telegram::fetch_range_gated(&client, gate.as_ref(), target, pos, want);
+    // THE DEADLINE LIVES HERE, not around the call.
+    //
+    // A timeout applied from the caller DROPS this future, so the slot's owner
+    // never sees a rejection: the window only runs `release`, and the connection
+    // that stalled never gets the reset recorded. That is exactly how a DC that
+    // stalls every part stayed un-parked (2026-12-01: 20 parts per body timing
+    // out at 30 s, retried for minutes, with `part window grew` proving parts
+    // were landing elsewhere). Bounding the FETCH instead keeps both the window
+    // and the connection learning from the same event.
+    let result = match tokio::time::timeout(
+        std::time::Duration::from_secs(PART_FETCH_TIMEOUT_SECS),
+        fetch,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            log(
+                "part fetch timed out - failing it over",
+                &serde_json::json!({
+                    "bot_id": bot_id,
+                    "pos": pos,
+                    "secs": PART_FETCH_TIMEOUT_SECS,
+                    "slot": slot,
+                }),
+            );
+            Err(part_timeout_error())
+        }
+    };
     match &result {
-        Ok(_) => window_slot.answered(),
-        Err(e) if window_rejects(e) => window_slot.rejected(),
+        Ok(_) => {
+            window_slot.answered();
+            // The connection answered, so it is not the bad wire Ã¢â‚¬â€ clear its
+            // reset streak and let a parked one come back at the next pick.
+            entry.note_part_ok(slot);
+        }
+        Err(e) if window_rejects(e) => {
+            window_slot.rejected();
+            // ONLY the wire parks a connection. A `FLOOD_WAIT` is the ACCOUNT
+            // being rate limited and a dead `file_reference` is the file, so
+            // moving either away from this socket would leave the same fault on
+            // another one.
+            if e.transport {
+                entry.note_transport_reset(slot);
+            }
+        }
         Err(_) => {}
     }
     result
@@ -775,7 +1017,7 @@ async fn prime_parts(
     // serial vs 723 ms split on a 406 MB 4K source). When the pool is nearly
     // empty it does the opposite: two pre-flights per request empty a 12-permit
     // pool, and every request behind them waits the full
-    // [`PRIME_GATE_WAIT_SECS`] window and then answers `parts busy` â€” the
+    // [`PRIME_GATE_WAIT_SECS`] window and then answers `parts busy` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
     // 2026-11-13 phone log, three stalls 80 s apart on ONE 552 MB file with a
     // single bot. One permit, fetched serially by `fetch_range_core`, returns
     // byte-identical data and leaves the pool depth for the requests already
@@ -818,7 +1060,7 @@ async fn prime_parts(
 /// platform router's 30 s timeout.
 ///
 /// A 1 MB part is fetched in well under a second at the measured rates, so a
-/// wait this long means the connection is saturated â€” but waiting is still the
+/// wait this long means the connection is saturated ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but waiting is still the
 /// better answer than refusing: MEASURED 2026-11-09 at 6 s, the fleet turned 17
 /// streams in 34 s into `parts busy` 503s (4 of 22 music files got nothing else),
 /// and a player that does not retry reads that as "this song will not play".
@@ -830,7 +1072,7 @@ pub const PRIME_GATE_WAIT_SECS: u64 = 12;
 ///
 /// Paying a second full window was measurably useless: in the 2026-11-13 phone
 /// log every stalled request spent 12 s, rotated the worker, spent another 12 s
-/// and then answered `503` â€” 24 s of silence, after which the player starts
+/// and then answered `503` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â 24 s of silence, after which the player starts
 /// another body and queues behind its own abandoned request. The retry is worth
 /// trying (a rotated worker is a different TCP connection and often answers at
 /// once); it is not worth another twelve seconds.
@@ -842,10 +1084,10 @@ pub const PRIME_GATE_RETRY_WAIT_SECS: u64 = 3;
 /// MadelineProto's `downloadPart()` has no attempt counter at all: it retries
 /// `upload.getFile` in place, `delay(1)` on `FLOOD_WAIT`, and exits only when the
 /// client disconnects. A first byte that has not been sent yet is in the same
-/// position â€” no bytes means nothing to corrupt â€” so instead of the pool's two
+/// position ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no bytes means nothing to corrupt ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so instead of the pool's two
 /// tries it keeps rotating workers until [`PREFLIGHT_HARD_CAP_SECS`] runs out.
 /// Measured on the phone 2026-11-13: DC3 was reset continuously for ~60 s
-/// (`dc candidate â€¦ step:` 8 â†’ 21) while the 4-attempt engine gave up inside the
+/// (`dc candidate ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ step:` 8 ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ 21) while the 4-attempt engine gave up inside the
 /// first blip and answered `503`.
 const PRIME_STALL_EXTRA_ATTEMPTS: u32 = 8;
 
@@ -853,7 +1095,7 @@ const PRIME_STALL_EXTRA_ATTEMPTS: u32 = 8;
 ///
 /// Only ever GROWS. A saturated pool must not extend anything (two tries is the
 /// whole point of [`GATE_BUSY_PREFIX`]), while a stalled part always leaves
-/// [`PRIME_STALL_EXTRA_ATTEMPTS`] more tries on the table â€” which is the closest
+/// [`PRIME_STALL_EXTRA_ATTEMPTS`] more tries on the table ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which is the closest
 /// a bounded engine can come to MadelineProto retrying a part forever.
 fn stall_attempt_budget(attempt: u32, budget: u32) -> u32 {
     budget.max(attempt.saturating_add(PRIME_STALL_EXTRA_ATTEMPTS))
@@ -862,7 +1104,7 @@ fn stall_attempt_budget(attempt: u32, budget: u32) -> u32 {
 /// Is a stalled part on a pool this small beyond what rotation can fix?
 ///
 /// [`BotEntry::pick_slot`] moves to the next WORKER, which is the whole recovery
-/// for a stall â€” but a one-bot install has no second session, so the pick hands
+/// for a stall ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but a one-bot install has no second session, so the pick hands
 /// back the same dead socket. MEASURED 2026-11-25 (`short_code 96wp5L`,
 /// `download served by bot {"pool_size":1}`): nine attempts of 12 s each, every
 /// one re-picking the connection that had stopped answering, and the player
@@ -897,7 +1139,7 @@ async fn reboot_stalled_bot(bot_id: &str) -> Result<Arc<crate::telegram::BotEntr
 /// bounded resolve is 22 s, which fits and is checked by
 /// `a_paas_first_byte_fits_inside_the_router_timeout`. A desktop has no router and
 /// waiting is still better than refusing there, so the wide value stands unless a
-/// PaaS marker is present â€” see [`crate::paas_env_present`].
+/// PaaS marker is present ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`crate::paas_env_present`].
 ///
 /// 8, not 6, after MEASURED 2026-11-09 on the fleet: with `PRIME_PARTS` at 12 and
 /// the worker rotating on a stall, ~20 refusals per 40 s still had a part that
@@ -925,7 +1167,7 @@ fn prime_gate_wait_secs() -> u64 {
 pub const GATE_BUSY_PREFIX: &str = "parts busy";
 
 /// Prefix of the error that means "a PART never came back and the POOL was not
-/// the reason" â€” permits were free while the fetch failed.
+/// the reason" ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â permits were free while the fetch failed.
 ///
 /// This is the wire: `Connection reset by peer`, `Timeout (-503)`, a connection
 /// runner dropped mid-receive. Waiting cannot fix it, so the answer is to rotate
@@ -946,7 +1188,7 @@ fn prime_split_allowed(free: usize) -> bool {
 /// How many parts the PRE-FLIGHT may hold, in its own pool, apart from the
 /// streaming budget.
 ///
-/// MEASURED 2026-11-09 â€” this was the whole of the "stuck on upgrading quality,
+/// MEASURED 2026-11-09 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â this was the whole of the "stuck on upgrading quality,
 /// never plays" report. BitChord asks for ONE track with three ranges at once
 /// (`bytes=0-65535` for its container sniff, then `65536-1048575`, then the
 /// open-ended body). Every one of those primes first, and every live body holds
@@ -956,8 +1198,8 @@ fn prime_split_allowed(free: usize) -> bool {
 /// them for the full [`PRIME_GATE_WAIT_SECS`] and answered `503 parts busy`; the
 /// app then restarted the download from byte 0 and never reached audio.
 ///
-/// Reproduced on an idle desktop server with one command â€”
-/// `node tools/probe_music_ranges.mjs --bodies 10 --read-mb 12` â€” which answered
+/// Reproduced on an idle desktop server with one command ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
+/// `node tools/probe_music_ranges.mjs --bodies 10 --read-mb 12` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which answered
 /// `head bytes=65536-1048575 -> HTTP 503 110B ttfb 12050ms` on every run.
 ///
 /// A first byte is not negotiable against throughput: it is what the player is
@@ -969,7 +1211,7 @@ fn prime_split_allowed(free: usize) -> bool {
 ///
 /// 12, not 6, after MEASURED 2026-11-09 on the five-dyno fleet: `download
 /// refused {"stage":"PARTS_BUSY"}` for four different players (libmpv, okhttp,
-/// Chrome on a TV, BitChord) inside 25 s, every one at `attempt:1` â€” the pool was
+/// Chrome on a TV, BitChord) inside 25 s, every one at `attempt:1` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the pool was
 /// empty before the request arrived, and a cold dyno's part takes longer than the
 /// 6 s window to come back.
 pub const PRIME_PARTS: usize = 12;
@@ -983,12 +1225,12 @@ fn prime_gate() -> &'static tokio::sync::Semaphore {
 ///
 /// A player asks for ONE track with three ranges at once (`bytes=0-65535` for its
 /// container sniff, `65536-1048575`, then the open-ended body), so every track
-/// start used to fire three primes in the same instant â€” on top of the bodies
+/// start used to fire three primes in the same instant ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â on top of the bodies
 /// already streaming other tracks. MEASURED 2026-11-09 with the desktop server
 /// and BitChord: with four tracks switching quickly, `TPHzRh`'s
 /// `bytes=0-65535` waited the full [`PRIME_GATE_WAIT_SECS`] and answered
 /// `503 parts busy`, and the app's answer to a 503 is to restart the download
-/// from byte zero â€” which added another body and more primes. Serialising the
+/// from byte zero ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which added another body and more primes. Serialising the
 /// primes of one file is what breaks that cycle.
 fn prime_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static MAP: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -1006,7 +1248,7 @@ fn prime_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// One resolve, bounded â€” `None` when it outran the pre-flight's budget.
+/// One resolve, bounded ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â `None` when it outran the pre-flight's budget.
 async fn resolve_bounded<F>(fut: F, what: &str) -> Option<Value>
 where
     F: std::future::Future<Output = Value>,
@@ -1036,13 +1278,13 @@ where
 ///
 /// ```text
 /// cached file_id refused as stale {resolved_age_s:73, verified_age_s:-1}
-/// download served by bot           â€¦ only the prime arrived
+/// download served by bot           ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ only the prime arrived
 /// download attempt failed          FILE_REFERENCE_EXPIRED (400)
 /// ```
 ///
 /// No body ever completed, so no id ever became verified, so every id stayed on
 /// the 60 s window, so the next range 61 s later dropped it and asked the origin
-/// for a NEW `file_reference` â€” which invalidates the one the body still
+/// for a NEW `file_reference` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which invalidates the one the body still
 /// streaming is using. Recoding the proof at the PRIME breaks that loop at the
 /// first byte instead of at the last. The write is skipped when the entry is
 /// already verified for this exact id: every request primes, and a cache write
@@ -1085,11 +1327,20 @@ fn prime_split(want: u64) -> (u64, Option<(u64, u64)>) {
 /// given up. Small on purpose: this covers a blip, not a dead file.
 pub const BODY_WINDOW_ATTEMPTS: u32 = 3;
 
+/// How long ONE part may hang before the lane fails it over.
+///
+/// Applied INSIDE [`fetch_part_windowed`], around the fetch itself, so the
+/// deadline is owned by the same code that knows which connection it belongs to:
+/// a timeout wrapped around the call drops the future, and a dropped future only
+/// releases its window slot Ã¢â‚¬â€ it never records a rejection against the
+/// connection, which is why a DC that stalled every part could not be parked.
+pub const PART_FETCH_TIMEOUT_SECS: u64 = 30;
+
 /// Does this error mean the bot's SESSION is broken rather than its network?
 ///
 /// MEASURED 2026-11-09 from the live log, `web.3`: `download stream aborted
 /// mid-body {"error":"AUTH_BYTES_INVALID (400)","short_code":"XPkhD3"}` twice for
-/// the same track. Telegram is saying the auth key itself is bad â€” a retry, a
+/// the same track. Telegram is saying the auth key itself is bad ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a retry, a
 /// reconnect and a worker rotation all change nothing, and the bot then poisons
 /// every stream it is picked for.
 fn is_auth_failure(message: &str) -> bool {
@@ -1138,13 +1389,13 @@ fn mark_session_bad(bot: &str, why: &str) {
 /// `FILE_REFERENCE_EXPIRED (400)` the ROW IS FINE and a resolve seconds later
 /// returns a working reference. MEASURED 2026-11-09 from the live log, after the
 /// part-budget work landed: two music files (`Bring Me The Horizon LosT.flac`,
-/// `02.Jangan.Pernah.Berubah.flac`) reached the client as **410** in one window â€”
+/// `02.Jangan.Pernah.Berubah.flac`) reached the client as **410** in one window ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
 /// and a player treats 410 as "deleted" and never asks again, which is the last
 /// way a healthy lossless row still looked unplayable.
 ///
 /// So a dead reference answers `503` + `Retry-After: 2`: retryable, and short
 /// enough that the player's own retry lands inside the resolve's wake-up. A bare
-/// transport/unknown failure stays `500` with no `Retry-After` â€” that one is not
+/// transport/unknown failure stays `500` with no `Retry-After` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that one is not
 /// a promise that a retry will help.
 fn giveup_status(err: &crate::telegram::GramErr) -> (u16, &'static str, Option<u64>) {
     if err.file_reference {
@@ -1159,7 +1410,7 @@ fn giveup_status(err: &crate::telegram::GramErr) -> (u16, &'static str, Option<u
         // The second clause is grammers' other shape for the same event: a
         // sender-pool runner torn down mid-retry, phrased with none of the TCP
         // words `is_transport_reset()` looks for, so it fell through to the
-        // fatal 500 â€” the one status a player never retries.
+        // fatal 500 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the one status a player never retries.
         (503, "UPSTREAM_STALL", Some(2))
     } else {
         (500, "DOWNLOAD_FAILED", None)
@@ -1178,7 +1429,7 @@ fn window(p: u64, want: u64, file_size: u64) -> Option<(u64, u64)> {
 /// WHY a read-ahead exists at all, and WHY it is a PART count: a part is capped at
 /// [`crate::telegram::MAX_CHUNK`] (512 KB) by grammers' parser, so at ~1 s per
 /// round trip a response that fetches one part at a time moves ~0.5 MB/s however
-/// fast the bot's pipe is — measured here on a 2160p ZIP entry, 4 MB range:
+/// fast the bot's pipe is Ã¢â‚¬â€ measured here on a 2160p ZIP entry, 4 MB range:
 /// **0.31 MB/s** sequentially, against 3.74 MB/s aggregate for FOUR concurrent
 /// streams on the same single bot. The bot was never the ceiling. So several parts
 /// of the SAME response stay in flight and are emitted in file order.
@@ -1196,8 +1447,8 @@ fn window(p: u64, want: u64, file_size: u64) -> Option<(u64, u64)> {
 /// where that limit is `1_044_456 - SIZE_OVERHEAD`, so a FULL 1 MB
 /// `upload::GetFile` reply aborts the connection's runner
 /// (`SenderPoolRunner was dropped during retry at send`) and 512 KB
-/// (`telegram::MAX_CHUNK`) is a hard ceiling. MadelineProto's 1 MB parts â€” the
-/// reason the PHP build felt faster â€” are out of reach without a custom MTProto
+/// (`telegram::MAX_CHUNK`) is a hard ceiling. MadelineProto's 1 MB parts ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
+/// reason the PHP build felt faster ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â are out of reach without a custom MTProto
 /// client, so concurrency is the only lever here.
 ///
 /// Measured on a phone (OnePlus CPH2581, 32 MB range mid-file, same 4K MKV):
@@ -1206,13 +1457,26 @@ fn window(p: u64, want: u64, file_size: u64) -> Option<(u64, u64)> {
 /// **Depth is not a reliable knob on its own**: measured on a phone (OnePlus
 /// CPH2581, 32 MB range, same 4K MKV) `1 x 8` gave **0.81 MB/s**, `8 x 8` 1.56,
 /// `8 x 32` 1.46-1.82, and one deeper-pipeline run measured 1.93 MB/s while the
-/// next measured 0.52 — the phone's Telegram path varies far more than the depth
+/// next measured 0.52 Ã¢â‚¬â€ the phone's Telegram path varies far more than the depth
 /// helps. What a depth CAN fix is the latency-bound single response measured
 /// above; what it must not do is overrun the sockets, which is why `1` stays a
 /// supported setting and the gates still decide the real concurrency.
 /// `PM_PIPELINE` remains as the pre-2026-11-26 name for this knob (see
 /// [`stream_prefetch()`]).
-pub const DEFAULT_STREAM_PREFETCH: usize = 20;
+///
+/// **12, not MadelineProto's 20** (MEASURED 2026-12-01, this box, 1247 MB file,
+/// three 60 s reads per cell). A response asking for 20 against a 20-part window
+/// owns the DC's whole tolerance, so a seek has to wait for silence to end:
+///
+/// | ask | sequential | seek TTFB | seek failures |
+/// |---|---|---|---|
+/// | 20 | 5.41 MB/s | 3.3–6.8 s | 2 × 503 in an earlier run |
+/// | **12** | **4.62 MB/s** | **1.0–2.9 s** | 0 |
+/// | 8 | 3.25 MB/s | 1.4–1.9 s | 0 |
+///
+/// 12 keeps 86 % of the sequential rate and gives seeks a slot to land in; the
+/// reserve in [`FILE_WINDOW_PREFLIGHT_RESERVE`] protects the rest.
+pub const DEFAULT_STREAM_PREFETCH: usize = 12;
 
 /// Upper clamp for [`stream_prefetch()`]. Past the process part budget
 /// (`workers x inflight`) a larger ask only queues inside the same gates, so the
@@ -1232,7 +1496,7 @@ fn clamp_prefetch(parts: usize) -> usize {
 /// One lane owns `workers x inflight` parts (32 at the defaults), and a response
 /// may ask for as many as the lanes it can use. Clamping every install at 32 was
 /// why a four-lane body stalled: `buffered(32)` spread over four lanes is 8 parts
-/// each — exactly where each lane's learned window stopped growing, because that
+/// each Ã¢â‚¬â€ exactly where each lane's learned window stopped growing, because that
 /// window only grows while it is FULL. MEASURED 2026-11-27: at prefetch 32 the
 /// four lanes sat at windows of 8-18 and one response did 21-23 MB/s; the depth
 /// was capping the lanes, not Telegram.
@@ -1270,7 +1534,7 @@ fn stream_prefetch() -> usize {
 use crate::telegram::{DocTarget, prepare_file_target};
 use crate::AppState;
 
-/* â”€â”€ payload â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ payload ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 pub fn decode_download_payload(payload: &str) -> Value {
     let mut s = payload.replace('-', "+").replace('_', "/");
@@ -1457,7 +1721,7 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-/* â”€â”€ Range â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Range ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 #[derive(Debug, Clone, Copy)]
 pub struct ByteRange {
@@ -1505,7 +1769,7 @@ pub fn parse_range_header(header: &str, size: u64) -> Option<ByteRange> {
     Some(ByteRange { start, end })
 }
 
-/* â”€â”€ mime / filename helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ mime / filename helpers ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 pub fn mime_by_ext(ext: &str) -> Option<&'static str> {
     Some(match ext {
@@ -1590,7 +1854,7 @@ pub fn stream_filename(file_name: &str, mime: &str) -> String {
     name
 }
 
-/* â”€â”€ handler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ handler ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 fn jstr(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
@@ -1606,12 +1870,27 @@ fn jnum(v: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/* â”€â”€ diagnostics â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/// The origin's file-reference SOURCE anchor for a resolve row:
+/// `(peer_id, message_id, updated_at, bot_id)`.
+///
+/// This is the message the media lives in, so an expired `file_reference` can be
+/// re-read instead of re-sent. All zero when this bot never received the file Ã¢â‚¬â€
+/// then no read is possible and only a send can mint a new reference.
+fn src_anchor_of(v: &Value) -> (u64, u64, u64, u64) {
+    (
+        jnum(v, "src_peer_id"),
+        jnum(v, "src_message_id"),
+        jnum(v, "src_updated_at"),
+        jnum(v, "src_bot_id"),
+    )
+}
+
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ diagnostics ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 /// Record a request the client is about to see fail.
 ///
-/// `http_status` is the number the PLAYER renders verbatim â€” Nuvio shows
-/// `HTTP 400 Bad Request [ERROR_CODE_IO_BAD_HTTP_STATUS]` and nothing else â€” so
+/// `http_status` is the number the PLAYER renders verbatim ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Nuvio shows
+/// `HTTP 400 Bad Request [ERROR_CODE_IO_BAD_HTTP_STATUS]` and nothing else ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so
 /// it is what turns a screenshot back into a request. It is also the field the
 /// old incidents never carried: the two **400** payload refusals below left no
 /// trace at all, which is why "the stream source is blocked or restricted" was
@@ -1663,7 +1942,7 @@ fn record_refusal(
 /// Answer a per-client abuse refusal (`ratelimit`).
 ///
 /// Always `429` + `Retry-After`: a player reads `5xx` and `404` as fatal and never
-/// retries, while `403` reads as "your account is gone" â€” AGENTS.md is explicit that
+/// retries, while `403` reads as "your account is gone" ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â AGENTS.md is explicit that
 /// a rate limit must answer 429. `Retry-After` is what makes a well-behaved client
 /// back off instead of hammering, which would keep its own budget spent.
 fn refuse_limit(
@@ -1700,14 +1979,14 @@ fn refuse_limit(
 /// What an empty resolve MEANS.
 ///
 /// A short_code that resolved to nothing is the client's fault only when the origin
-/// ANSWERED. When it never answered â€” DNS, TCP, timeout â€” the fault is upstream, and
+/// ANSWERED. When it never answered ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â DNS, TCP, timeout ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the fault is upstream, and
 /// saying so is the whole difference between a recoverable stream and a dead one:
 /// ExoPlayer retries a `5xx` on its own, while it renders a `400` verbatim as
 /// `HTTP 400 Bad Request [ERROR_CODE_IO_BAD_HTTP_STATUS]` and gives up. Measured on a
 /// phone (2026-11-02) where the origin timed out: every play showed exactly that 400.
 ///
 /// ponytail: reads the 20 s origin gate, so a genuine miss arriving right after an
-/// outage also answers 503 for at most those 20 s â€” the retry gets the real 400/404.
+/// outage also answers 503 for at most those 20 s ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the retry gets the real 400/404.
 fn resolve_busy_wait(v: &Value) -> Option<i64> {
     let retry = jnum(v, "retry_after");
     if retry > 0 {
@@ -1783,7 +2062,7 @@ pub fn plan_download_candidates(
 /// Wall-clock second this process started.
 ///
 /// A Telegram `file_reference` is bound to the session that minted it, so an id
-/// stamped before this instant cannot be used by this process at all â€” the
+/// stamped before this instant cannot be used by this process at all ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
 /// session that owned it is gone. Lazily fixed at the first download, which is
 /// also the first moment the value matters.
 fn boot_at() -> i64 {
@@ -1797,7 +2076,7 @@ fn download_allowed(addon_open: bool, authenticated: bool, node_public: bool) ->
     addon_open || authenticated || node_public
 }
 
-/* â”€â”€ split (byte-concatenated) streams â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ split (byte-concatenated) streams ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container {
@@ -1857,7 +2136,7 @@ struct SplitPart {
     size: u64,
 }
 
-/// `parts: [{short_code, file_size}, â€¦]`, or `None` for an ordinary single file.
+/// `parts: [{short_code, file_size}, ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦]`, or `None` for an ordinary single file.
 fn split_parts_from_payload(payload: &Value) -> Result<Option<Vec<SplitPart>>, String> {
     let Some(value) = payload.get("parts") else {
         return Ok(None);
@@ -1974,8 +2253,8 @@ fn split_windows(parts: &[SplitPart], start: u64, end: u64) -> Vec<SplitWindow> 
 /// Cut a single-file window plan into the PARTS `upload::getFile` will really be
 /// asked for, so the read-ahead depth counts parts instead of 1 MB windows.
 ///
-/// The cut uses [`crate::telegram::plan_limit`] — the same function
-/// `fetch_range_core()` itself uses — so each entry here is exactly ONE
+/// The cut uses [`crate::telegram::plan_limit`] Ã¢â‚¬â€ the same function
+/// `fetch_range_core()` itself uses Ã¢â‚¬â€ so each entry here is exactly ONE
 /// `upload::getFile`, and handing it to `fetch_part_windowed()` cannot silently
 /// turn into several 4 KB chunks. The BYTES are unchanged: same ranges, same
 /// order, only scheduled further ahead. `1 MB window -> at most two 512 KB parts`,
@@ -2039,7 +2318,7 @@ async fn ensure_split_target(
     if id.is_empty() {
         // Cheap rung first: `/resolve-files` answers a stored row for THIS bot in
         // ~200 ms and never relays. The list prewarm warms the sibling parts, so a
-        // tap should not need the ladder at all — and when the origin has the row
+        // tap should not need the ladder at all Ã¢â‚¬â€ and when the origin has the row
         // but this process does not, the ladder was pure waste (measured 12.5 s on
         // one part before this).
         let cheap = tokio::time::timeout(
@@ -2324,7 +2603,7 @@ async fn serve_zip_split(
     let bot_task = bot_id.clone();
     let code_for_task = first_code.clone();
     let prefetch = stream_prefetch();
-    // Schedule PARTS, not 1 MB windows — see [`split_plan_parts()`].
+    // Schedule PARTS, not 1 MB windows Ã¢â‚¬â€ see [`split_plan_parts()`].
     let plan = split_plan_parts(plan);
     tokio::spawn(async move {
         let _stream_permit = stream_permit;
@@ -2783,7 +3062,7 @@ async fn serve_remux_split(
 }
 
 /// Drop a cached reference and refresh it. Used when Telegram answers
-/// `FILE_REFERENCE_EXPIRED` â€” a normal event after the resolve cache ages out.
+/// `FILE_REFERENCE_EXPIRED` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a normal event after the resolve cache ages out.
 ///
 /// CHANGE 1: the local re-send goes first, from the id this part is already
 /// using, and the origin's `force=1&nocache=1` re-mint is reached only when the
@@ -2814,7 +3093,7 @@ async fn refresh_split_target(
 ///
 /// One batch `/resolve-files` call queues the whole set at the origin, then each
 /// part is resolved into a `DocTarget`. The stream itself stays lazy: if a part
-/// is still cold at a boundary, `ensure_split_target` waits on the same mutex â€”
+/// is still cold at a boundary, `ensure_split_target` waits on the same mutex ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
 /// but in the normal case the boundary never pays a resolve.
 async fn warm_split_targets(
     parts: &[SplitPart],
@@ -3035,7 +3314,7 @@ async fn handle_split_download(
             return json_response(503, &serde_json::json!({"ok": 0, "message": e, "retry_after": 3}));
         }
     };
-    // A ZIP volume (`â€¦mkv.zip.001`) is not Matroska and not a byte split: the
+    // A ZIP volume (`ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦mkv.zip.001`) is not Matroska and not a byte split: the
     // movie is one stored entry inside a ZIP64 archive. Probe the central
     // directory and serve the entry directly when it is stored.
     if head.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || head.starts_with(&[0x50, 0x4B, 0x05, 0x06]) {
@@ -3168,7 +3447,7 @@ async fn handle_split_download(
     let targets_task = targets.clone();
     let bot_task = bot_id.clone();
     let prefetch = stream_prefetch();
-    // Schedule PARTS, not 1 MB windows — see [`split_plan_parts()`].
+    // Schedule PARTS, not 1 MB windows Ã¢â‚¬â€ see [`split_plan_parts()`].
     let plan = split_plan_parts(plan);
     let code_for_task = first_code.clone();
     tokio::spawn(async move {
@@ -3291,11 +3570,11 @@ async fn handle_split_download(
         .unwrap_or_else(|_| json_response(500, &serde_json::json!({"ok": 0, "message": "response build failed"})))
 }
 
-/* ── api_id lanes: one response over several Telegram applications ───────── */
+/* Ã¢â€â‚¬Ã¢â€â‚¬ api_id lanes: one response over several Telegram applications Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 
 /// One lane as a live body sees it: its bot, its OWN `file_reference`, and its
 /// learned speed. A `file_reference` is bound to the session that minted it, so
-/// each lane must hold its own — sharing one across lanes answers 410.
+/// each lane must hold its own Ã¢â‚¬â€ sharing one across lanes answers 410.
 struct LaneIo {
     lane: std::sync::Arc<crate::lanes::Lane>,
     entry: std::sync::Arc<crate::telegram::BotEntry>,
@@ -3322,7 +3601,7 @@ struct LaneIo {
 /// Mid-body reference refreshes allowed per lane per body.
 ///
 /// 32, not 4. A `file_reference` dies mid-body on a long read, and a lane whose
-/// reference is dead fails ONE PART per part until it re-mints — so a four-body
+/// reference is dead fails ONE PART per part until it re-mints Ã¢â‚¬â€ so a four-body
 /// budget let a 200 MB stream exhaust the three secondary lanes early and finish
 /// on lane 1 alone. MEASURED 2026-11-27, 200 MB: round 1 7.40 MB/s, round 2
 /// 2.65 MB/s with `2112408:399p` and `0p` on the other three. Each mint is
@@ -3388,7 +3667,7 @@ fn pick_lane(lanes: &[std::sync::Arc<LaneIo>], tried: &[usize]) -> Option<usize>
 
 /// How many times a lane's mint is retried while the origin is busy.
 ///
-/// `503 Server busy resolving file` is the origin queueing, not refusing —
+/// `503 Server busy resolving file` is the origin queueing, not refusing Ã¢â‚¬â€
 /// measured 2026-11-27: after a few back-to-back 100 MB bodies every
 /// `resolve-file` answered it for a minute, and the lane was dropped for the
 /// whole body. Three tries over ~1.2 s turns that into a lane that joins late
@@ -3409,7 +3688,7 @@ async fn origin_lane_id(short_code: &str, bot: &str, held: &str, forced: bool) -
         // answers `503 Server busy resolving file` to when six lanes ask at once
         // (measured 2026-11-28: `wanted: 6`, `lanes: 2`), and it discards the row
         // the list-time prewarm had just created for this bot. The plain resolve
-        // READS that row — a cached hit at the origin with no send — so the forced
+        // READS that row Ã¢â‚¬â€ a cached hit at the origin with no send Ã¢â‚¬â€ so the forced
         // mint is demoted to the fallback for a row that is genuinely gone.
         let plain = resolve_shortcode(short_code, bot, false).await;
         if !id_of(&plain).is_empty() {
@@ -3436,7 +3715,7 @@ async fn origin_lane_id(short_code: &str, bot: &str, held: &str, forced: bool) -
 /// SEND the origin's id from this bot, so the reference is genuinely its own.
 ///
 /// `mint.rs::mint()` decodes the id, sends it with `messages.sendMedia`, and takes
-/// the `file_reference` off the REPLY document — that send is the step that makes
+/// the `file_reference` off the REPLY document Ã¢â‚¬â€ that send is the step that makes
 /// the reference this session's. The origin's id is minted by ITS session and
 /// answers 400 `FILE_REFERENCE_EXPIRED` on our first part when used directly, and
 /// re-sending a DIFFERENT bot's id answers `MEDIA_EMPTY`. The origin's own id is
@@ -3454,12 +3733,39 @@ async fn send_lane_id(short_code: &str, bot: &str, source: &str) -> Option<Strin
 /// readable from the session that produced it: measured 2026-11-28 on a cold
 /// title, using the raw answer made two lanes serve 0 bytes with 77/78
 /// `FILE_REFERENCE_EXPIRED` parts each. So the raw id is SENT once and the reply's
-/// reference is what the lane uses — the same rule as the `fresh=1` rung. A refused
+/// reference is what the lane uses Ã¢â‚¬â€ the same rule as the `fresh=1` rung. A refused
 /// send keeps the raw id as the last resort; the warm-up probe converts it later.
 async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<String> {
-    let raw = origin_lane_id(short_code, bot, held, true).await;
+    // READ THE MESSAGE THE ORIGIN NAMES BEFORE SPENDING A SEND (2026-11-30).
+    //
+    // The forced answer carries `src_message_id` Ã¢â‚¬â€ the message the origin's own
+    // delivery created Ã¢â‚¬â€ and a bot can read a message it received. Reading it gives an
+    // id bound to OUR session without a `sendMedia`; measured 117 ms against 1-2 s for
+    // the send, and the first tap of a cold body is dozens of these.
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        crate::resolve::resolve_shortcode_forced(short_code, bot, Some(held)),
+    )
+    .await
+    .ok()?;
+    let raw = id_of(&body);
     if raw.is_empty() {
         return None;
+    }
+    let msg_id = jnum(&body, "src_message_id") as i32;
+    let peer_id = jnum(&body, "src_peer_id") as i64;
+    if msg_id > 0 {
+        if let Some(ours) =
+            crate::mint::renew_from_message(bot, short_code, msg_id, peer_id, &raw).await
+        {
+            if !ours.is_empty() {
+                log(
+                    "lane id rebuilt by reading the message the origin named - no send",
+                    &serde_json::json!({"bot_id": bot, "short_code": short_code, "msg_id": msg_id}),
+                );
+                return Some(ours);
+            }
+        }
     }
     match send_lane_id(short_code, bot, &raw).await {
         Some(ours) => Some(ours),
@@ -3475,11 +3781,11 @@ async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<Strin
 
 /// One lane's file id.
 ///
-/// Rungs, warmest first: an id this process minted → the origin's STORED row for
-/// this bot (used as-is) → `force=1&nocache=1` (used as-is) → a local send of the
+/// Rungs, warmest first: an id this process minted Ã¢â€ â€™ the origin's STORED row for
+/// this bot (used as-is) Ã¢â€ â€™ `force=1&nocache=1` (used as-is) Ã¢â€ â€™ a local send of the
 /// body's id when the origin is silent.
 ///
-/// An empty answer means "ask again" (`lane_io_for` retries) — never that the lane
+/// An empty answer means "ask again" (`lane_io_for` retries) Ã¢â‚¬â€ never that the lane
 /// is unusable.
 async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     // STAGE TIMING (2026-11-30): cold first touch sits at ~26.6 s no matter what
@@ -3503,7 +3809,7 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     //
     // `origin_lane_id(plain)` carries an 8 s timeout and, on a miss, makes a SECOND
     // origin call (fresh_from) inside that same budget. On a cold code that is 8 s
-    // spent to learn "there is no row" — measured 8 016 ms, got=false — before the
+    // spent to learn "there is no row" Ã¢â‚¬â€ measured 8 016 ms, got=false Ã¢â‚¬â€ before the
     // forced rung has even been looked at. Two seconds is generous for a cache read;
     // if it misses, the forced mint (which runs concurrently) owns the wait.
     // FIRST USABLE ANSWER WINS, NOT THE SLOWER ONE (2026-11-30).
@@ -3537,9 +3843,19 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
             }
         }));
     }
+    // `forced_mint_id` USED TO RACE HERE. It is the origin's `force=1&nocache=1`,
+    // i.e. a real send Ã¢â‚¬â€ the slowest rung there is (measured 4-8 s, and 10 s on a
+    // MEDIA_EMPTY code). Racing it against the cheap rungs meant a cold tap could
+    // start an origin send even when a 63 ms read would have answered.
+    // It now runs ONLY after both cheap rungs have failed (below).
+    // The cheapest rung of all: read back the message this client itself sent
+    // (~58-67 ms, no send). It races the origin rungs, so a warm anchor can reach
+    // the first byte without waiting for any mint.
     {
         let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
-        pm_rungs.push(Box::pin(async move { forced_mint_id(&sc, &b, &h).await }));
+        pm_rungs.push(Box::pin(async move {
+            crate::mint::refresh_by_read(&b, &sc, &h).await
+        }));
     }
     while let Some(next) = futures_util::StreamExt::next(&mut pm_rungs).await {
         if let Some(id) = next {
@@ -3554,6 +3870,31 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
             }
         }
     }
+    // LAST RESORT, IN ORDER (2026-11-30).
+    //
+    //   1. the origin's `force=1&nocache=1` mint Ã¢â‚¬â€ a SEND, the slowest rung, and
+    //      on an anchor-bearing code it answers `use_message_id` instead of an id
+    //      (the byte path's `read_only_msg` then reads that message, so the send is
+    //      never made);
+    //   2. one local `sendMedia` with the body's own id.
+    //
+    // Only reached when the stored row AND the read both failed, which is the
+    // definition of "nothing cheap works".
+    let forced = forced_mint_id(short_code, bot, held).await;
+    if let Some(id) = forced {
+        if !id.is_empty() {
+            crate::mint::remember(short_code, bot, &id);
+            log(
+                "mint_lane forced mint (last resort) answered",
+                &serde_json::json!({
+                    "bot_id": bot,
+                    "short_code": short_code,
+                    "ms": pm_t0.elapsed().as_millis() as u64,
+                }),
+            );
+            return id;
+        }
+    }
     // LAST RUNG: one local send with the body's own id. Without it a cold code
     // answered 503 at 14.0 s instead of 206: the origin had not minted, so this is
     // the only remaining source. 6 s is a better price than no first byte.
@@ -3566,7 +3907,27 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
 /// The force answer is tried DIRECTLY first; a 400 on it means this session cannot
 /// read it, so ONE `sendMedia` converts it (see `lane_io_for`). Mid-body is the
 /// expensive path already, so the send is not worth probing for first.
+/// PROBE: run the mid-stream refresh seam for a pair that is expected to hold an
+/// anchor, so "the read path is what heals a lane" is observed rather than assumed.
+pub(crate) async fn probe_refresh_lane(short_code: &str, bot: &str, held: &str) -> String {
+    refresh_lane_id(short_code, bot, held).await
+}
+
 async fn refresh_lane_id(short_code: &str, bot: &str, held: &str) -> String {
+    // READ FIRST. A dead reference on a file this client itself sent can be renewed
+    // by reading that message back Ã¢â‚¬â€ measured 58-67 ms, no send, no relay. Mid-body
+    // it is the difference between a part that resumes and one that queues behind
+    // the origin's mint.
+    if let Some(id) = crate::mint::refresh_by_read(bot, short_code, held).await {
+        if !id.is_empty() {
+            crate::mint::remember(short_code, bot, &id);
+            log(
+                "lane refresh used a read, not a send",
+                &serde_json::json!({"bot_id": bot, "short_code": short_code}),
+            );
+            return id;
+        }
+    }
     let mut id = String::new();
     for attempt in 0..LANE_MINT_ATTEMPTS {
         if attempt > 0 {
@@ -3615,7 +3976,7 @@ async fn lane_io_for(
         Some(e) => e,
         None => {
             // DO NOT BOOT A LANE INSIDE A BODY. `boot()` dials Telegram, may log in,
-            // and waits out DC candidates — during a reconnect that is the 6 s
+            // and waits out DC candidates Ã¢â‚¬â€ during a reconnect that is the 6 s
             // `MINT_TIMEOUT` the handoff measured across seven lanes, while the body's
             // first byte waited for it. A lane that is not ALREADY booted is skipped for
             // this body and warmed in the background, so the next body has it. The
@@ -3670,7 +4031,7 @@ async fn lane_io_for(
     }
     // A lane is NEVER dropped for a reference it could not mint.
     //
-    // The shortcode resolves for the install, so it resolves for every lane — the
+    // The shortcode resolves for the install, so it resolves for every lane Ã¢â‚¬â€ the
     // only thing a lane lacks is a reference minted by ITS session. Starting from
     // the id the body already holds gives the lane a target that is wrong for it
     // and right for the file: its first part answers 400, the refresh re-mints
@@ -3871,14 +4232,23 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         let a = jstr(&payload, "bot_id");
         if a.is_empty() { ctx.first_param(&["bot_id"]) } else { a }
     };
+    // (peer_id, message_id, updated_at, bot_id) from whichever resolve row is used,
+    // so the log can show whether this bot holds a readable anchor at all.
+    let mut src_anchor = (0u64, 0u64, 0u64, 0u64);
+    // Set when the origin answered `fresh=1` with `use_message_id`: it saved a
+    // relay send and handed back a message this bot can read instead.
+    let mut read_only_msg: u64 = 0;
+    // The peer that message lives in, so the anchor we store after a successful
+    // read is complete and the next refresh is local.
+    let mut read_only_peer: i64 = 0;
 
-    // ── Start the lanes' cold start NOW, in parallel with the pre-flight ───────
+    // Ã¢â€â‚¬Ã¢â€â‚¬ Start the lanes' cold start NOW, in parallel with the pre-flight Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
     //
     // Lane setup is where a body lost lanes: measured 2026-11-28, the first Play
     // of a cold title spent the pre-flight resolving, then started the lanes from
     // cold and dropped every lane whose mint missed the 6 s setup window
     // (`wanted: 6`, `lanes: 3`, 8.3 s to first byte). Widening that window is not
-    // the fix — it is first-byte latency for every viewer — so the work is
+    // the fix Ã¢â‚¬â€ it is first-byte latency for every viewer Ã¢â‚¬â€ so the work is
     // OVERLAPPED: each non-primary lane starts minting here, and the body start
     // awaits these handles with only the REMAINDER of the window.
     let mut lane_premint: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
@@ -3925,7 +4295,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     //
     // This used to run only when the payload carried an id (`!file_id.is_empty()`).
     // Stream URLs built by this addon carry only the short_code, so the condition
-    // was false for every real Play and each Range request resolved again â€” the
+    // was false for every real Play and each Range request resolved again ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
     // player then re-asks on every seek, so a single playback fired a resolve per
     // range. That is what the user saw as "while playing it keeps requesting a new
     // file_id", and against a busy origin (HTTP 503 on `/resolve-file`) it is what
@@ -3947,27 +4317,29 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // with it (and the reference inside it is not interchangeable either).
             // The cache is already keyed `short_code:bot_id`, and this second check
             // rejects an entry that names a different bot than the one we are about
-            // to use â€” belt and braces, because using a foreign id can only fail
+            // to use ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â belt and braces, because using a foreign id can only fail
             // later (FILE_REFERENCE_EXPIRED) after a wasted round-trip.
             let entry_bot = jstr(&entry, "bot_id");
             let same_bot = entry_bot.is_empty() || entry_bot == eff_bot;
+            // The anchor is stored with the row, so a cached id keeps its source.
+            src_anchor = src_anchor_of(&entry);
             let verified = entry.get("verified_at").and_then(|v| v.as_i64()).unwrap_or(0);
             let resolved = entry.get("resolved_at").and_then(|v| v.as_i64()).unwrap_or(0);
             // A `file_reference` lives ~1 h, so an id is trusted only while it is
-            // younger than that â€” measured, not guessed:
-            //   â€¢ the reference inside a 2 h-cached id was ALWAYS dead, so every
+            // younger than that ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured, not guessed:
+            //   ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ the reference inside a 2 h-cached id was ALWAYS dead, so every
             //     Eclipse track logged `FILE_REFERENCE_EXPIRED` on its first byte
             //     and then re-resolved;
-            //   â€¢ the browser's `<audio>` gives the response ~20 s before it fires
+            //   ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ the browser's `<audio>` gives the response ~20 s before it fires
             //     `error` ("Playback error - stream unavailable"), and the forced
             //     re-resolve can take longer than that.
             // An id that was never PROVEN by a real fetch (`verified_at == 0`) is
-            // therefore only trusted while it is minutes old; anything older â€” or
-            // any entry saved by an older build, which has neither stamp â€” is
+            // therefore only trusted while it is minutes old; anything older ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â or
+            // any entry saved by an older build, which has neither stamp ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â is
             // refreshed BEFORE the first byte instead of after a failed one.
             // Two windows, not one 3000 s window: a Telegram `file_reference`
             // dies well inside an hour, so a 50-minute "fresh enough" test let a
-            // dead reference start a Play and answer 400 on the first chunk â€”
+            // dead reference start a Play and answer 400 on the first chunk ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
             // measured on the phone (`F2tdzm`, `pVid3z`, `q8RbRv`). A PROVEN id
             // gets 20 minutes; one that was never fetched yet (prewarm output)
             // gets 10, because nobody has checked it.
@@ -3987,7 +4359,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // MEASURED 2026-11-07 on the production build, from the live log: 7 of
             // 7 Eclipse plays started from an UNVERIFIED cached id and every one of
             // them died with `FILE_REFERENCE_EXPIRED (400)` before the first byte,
-            // then recovered on a forced re-resolve â€” and the client had already
+            // then recovered on a forced re-resolve ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and the client had already
             // moved to the next song by then. That failure IS the "it skips the
             // song" symptom, so the 600 s trust window for an unverified id was
             // 600 s too generous: a `file_reference` is minted per send and is
@@ -3997,25 +4369,25 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // and the normal resolve mints a live reference: one origin call
             // (~0.4 s measured) instead of a guaranteed 400 plus a recovery the
             // player does not wait for. A PROVEN id (verified_at > 0) keeps its
-            // 20-minute window â€” those are the ones that actually stream.
+            // 20-minute window ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â those are the ones that actually stream.
             // 60 s, not 0, for an UNVERIFIED id.
             //
             // MEASURED 2026-11-09, local log with a real player (BitChord walking
             // a 60 MB FLAC in ranges): `window = 0` means every request throws the
-            // cached id away and asks the origin for a new one â€” and the origin
+            // cached id away and asks the origin for a new one ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and the origin
             // mints a NEW `file_reference` each time, which invalidates the one the
             // body currently streaming is still using. The result is a body that
-            // dies at 64 KBâ€“1 MB on its next window:
+            // dies at 64 KBÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“1 MB on its next window:
             //
             //   cached file_id refused as stale {resolved_age_s:73, verified_age_s:-1}
-            //   download served by bot            â€¦ only the prime arrived
+            //   download served by bot            ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ only the prime arrived
             //   download attempt failed           FILE_REFERENCE_EXPIRED (400)
             //
             // and the client sits on "upgrading quality" forever because the
             // buffer it is filling keeps being thrown away.
             //
             // The 0 came from a real measurement too (2026-11-07: 7 of 7 plays
-            // began with an unverified id and died before the first byte) â€” but
+            // began with an unverified id and died before the first byte) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but
             // that was a TEN-MINUTE-old id. 60 s covers a normal playback burst
             // (one resolve per minute per track instead of one per range) while
             // still refusing anything old enough to be dead on arrival. A genuinely
@@ -4035,7 +4407,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         "resolved_age_s": if resolved > 0 { now() - resolved } else { -1 },
                     }),
                 );
-                // THE ID IN HAND IS THAT SAME STALE ONE â€” let go of it.
+                // THE ID IN HAND IS THAT SAME STALE ONE ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â let go of it.
                 //
                 // This route arrives holding a `file_id` from the caller's payload,
                 // and that payload was built from the very cache entry just judged
@@ -4080,12 +4452,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         }
     }
 
-    /* â”€â”€ per-client abuse limits â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+    /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ per-client abuse limits ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
     // Checked HERE, not at request entry: by now the short code (or the minted
     // file_id) is known, so a seek, a segmented download and a preload of the SAME
     // file fold onto one slot instead of spending the client's whole budget. That
     // is what keeps a 16-connection download manager and a scrub bar from ever
-    // looking like a scraper â€” see `ratelimit.rs`.
+    // looking like a scraper ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see `ratelimit.rs`.
     //
     // The guard MUST travel with the response body (it is moved into the streaming
     // task far below). Released when this function returns, it would cap *requests*
@@ -4194,7 +4566,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // WHEN to come back: `429` + `retry_after` (the remaining wait), not
                 // a `403` that reads like "connect your bot". Logging in again before
                 // that duration ends is what extends it, so nothing here retries the
-                // login â€” it only reports the deadline the login has to wait for.
+                // login ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it only reports the deadline the login has to wait for.
                 let flood =
                     crate::session::flood_seconds_in(prov.error.as_deref().unwrap_or(""))
                         .max(crate::session::flood_remaining_for(&bot_id));
@@ -4251,12 +4623,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // the environment supplies its token (`BOT_TOKENS`) and it can be logged in
     // here on demand. Without the second half a scaled-out deploy only ever uses
     // the bots whose session happens to live on the instance the request landed
-    // on â€” measured on Heroku: 5 dynos, 5 independent pools, the added bot used
+    // on ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured on Heroku: 5 dynos, 5 independent pools, the added bot used
     // by one dyno in five.
     //
     // The second half is gated on THIS bot having no recorded login wait. Telegram
-    // applies the wait per token â€” measured on the six `BOT_TOKENS` bots: four were
-    // waiting (1365/1369/1379/1381 s) while two signed in in under 400 ms â€” so a
+    // applies the wait per token ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured on the six `BOT_TOKENS` bots: four were
+    // waiting (1365/1369/1379/1381 s) while two signed in in under 400 ms ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so a
     // session-less bot whose token is NOT waiting is perfectly usable and must stay
     // a candidate. Judging every bot by one bot's wait is what took the healthy
     // ones offline with the sick ones.
@@ -4278,8 +4650,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 && crate::session::env_token_for(id).is_some())
     };
 
-    // A Bot API `file_id` belongs to the bot that MINTED it â€” its embedded
-    // `file_reference` is not interchangeable â€” so rotating bots for a request
+    // A Bot API `file_id` belongs to the bot that MINTED it ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â its embedded
+    // `file_reference` is not interchangeable ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so rotating bots for a request
     // that already carries a file_id is guaranteed to fail. Measured on a pool
     // burst against one stream URL: 5 of 12 ranges returned `410
     // FILE_REFERENCE_EXPIRED`, and every 410 body named a DIFFERENT bot than the
@@ -4325,7 +4697,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     if file_id.is_empty() && !short_code.is_empty() {
         // SERVING A PLAYER IS WORTH WAITING FOR.
         //
-        // A player does not retry a 503 — it shows "stream error" and stops. So a
+        // A player does not retry a 503 Ã¢â‚¬â€ it shows "stream error" and stops. So a
         // RETRYABLE condition is waited out here, inside a bounded budget, instead
         // of being handed to the caller as a hard error:
         //   * the origin-down gate (one transient timeout used to break every Play
@@ -4375,7 +4747,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             let busy = resolve_busy_wait(&attempt);
             // WAIT only when the origin said it is WORKING on this code (`retry_after`)
             // or this attempt armed the origin gate (a timeout/reset). A plain "no id"
-            // with the origin answering — a 404 for a code that does not exist — is a
+            // with the origin answering Ã¢â‚¬â€ a 404 for a code that does not exist Ã¢â‚¬â€ is a
             // verdict, not a delay: measured 2026-11-29, `short_code=r` span the whole
             // 20 s budget and then got a transparent retry, doubling the wait for a
             // code that will never resolve.
@@ -4414,6 +4786,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             let a = jstr(&resolved, "file_id_mt");
             if a.is_empty() { jstr(&resolved, "file_id") } else { a }
         };
+        // `use_message_id` = the origin answered `fresh=1` by naming a message to
+        // read instead of spending a relay send. Carried out of this block because
+        // the byte path is what turns it into a target.
+        if jnum(&resolved, "use_message_id") == 1 {
+            read_only_msg = jnum(&resolved, "src_message_id");
+            read_only_peer = jnum(&resolved, "src_peer_id") as i64;
+        }
         let message = jstr(&resolved, "message");
         if candidate_id.is_empty() {
             if crate::resolve::dead_bot_result(&resolved) {
@@ -4451,7 +4830,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         }
         if !candidate_id.is_empty() {
             file_id = candidate_id;
-            let rs = jnum(&resolved, "file_size");
+            src_anchor = src_anchor_of(&resolved);            let rs = jnum(&resolved, "file_size");
             if rs > 0 {
                 file_size = rs;
             }
@@ -4482,7 +4861,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     if file_id.is_empty() {
         if let Some(reason) = resolve_bot_dead {
             // 410, NOT 503: a deleted bot is permanent. No `Retry-After`, because
-            // there is no future moment at which this token relays again â€” the
+            // there is no future moment at which this token relays again ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
             // answer tells the caller to swap the token, and `/api/bots` has
             // already dropped the row (`mark_bot_dead`).
             record_refusal(
@@ -4597,7 +4976,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         );
     }
 
-    /* â”€â”€ global stream cap â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+    /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ global stream cap ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
     // At most `--max-streams` (default 256) downloads run at once; the rest
     // QUEUE for up to 5 s and then answer 503 + Retry-After, so 400+ viewers
     // queue deterministically instead of all opening a Telegram part at once.
@@ -4641,7 +5020,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         }
     };
 
-    /* â”€â”€ pick a bot â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+    /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ pick a bot ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
     let mut boot_err: Option<String> = None;
     let mut entry = None;
     let mut tried: Vec<String> = Vec::new();
@@ -4652,7 +5031,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // The SAME predicate the candidate planner used, so planning and booting
         // cannot disagree: `has_local_session` alone would skip an env-supplied bot
         // on an instance that has not logged it in yet, so accept it and pass its
-        // token through â€” unless a login flood makes that login impossible, in
+        // token through ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â unless a login flood makes that login impossible, in
         // which case skipping it is the whole point.
         let env_token = crate::session::env_token_for(&candidate);
         if candidate.is_empty() || !usable(&candidate) || tried.contains(&candidate) {
@@ -4667,7 +5046,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             }
             Err(e) => {
                 // Recorded against THIS bot: the wait is per token, so the next
-                // candidate â€” and the next request â€” may sign in fine. `boot()`
+                // candidate ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and the next request ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â may sign in fine. `boot()`
                 // records it too; this keeps the caller's view honest.
                 crate::session::note_flood_for(&candidate, &e);
                 log("download boot failed for bot", &serde_json::json!({"bot_id": candidate, "error": e}));
@@ -4688,7 +5067,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         }
     }
     // `mut`, because a one-bot pool has to evict and re-boot this entry when a
-    // stall repeats â€” see [`stall_needs_reconnect`].
+    // stall repeats ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`stall_needs_reconnect`].
     let Some(mut entry) = entry else {
         // A Telegram login flood is retryable and must NOT look like "your bot is
         // gone": answer 429 + retry_after so a player backs off instead of
@@ -4723,7 +5102,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // The verbatim Telegram error, always present so nothing is hidden
             // behind a friendly line: "rpc error 420: FLOOD_WAIT caused by
             // auth.importBotAuthorization (value: 460)", "API credentials are
-            // missing: â€¦", "bot sign-in failed: â€¦".
+            // missing: ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", "bot sign-in failed: ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦".
             "error_detail": detail,
             "hint": if flood > 0 {
                 "Telegram rate limited the bot login. This clears by itself; retry shortly."
@@ -4738,7 +5117,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     };
 
     // Which bot actually serves this request. `pick_pool_bot()` round-robins over
-    // the pool, so a burst must show several bot ids here â€” that is how streaming
+    // the pool, so a burst must show several bot ids here ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that is how streaming
     // load balancing is verified (group the lines by bot_id in the logs).
     log(
         "download served by bot",
@@ -4750,13 +5129,20 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // The whole pre-flight, request -> first byte. This interval had no line of
             // its own, which is why five fixes in a row moved the cold total by zero.
             "preflight_ms": started.elapsed().as_millis() as u64,
+            // The re-read anchor: a stored source means an expired reference can be
+            // renewed by messages.getMessages instead of a relay send. `src_age_s`
+            // -1 means this bot has no anchor and only a send can renew it.
+            "src_peer": src_anchor.0,
+            "src_msg": src_anchor.1,
+            "src_age_s": if src_anchor.2 > 0 { now().saturating_sub(src_anchor.2 as i64) } else { -1 },
+            "src_bot": src_anchor.3,
         }),
     );
 
     file_name = stream_filename(&file_name, &file_mime);
     file_mime = guess_video_mime(&file_name, &file_mime);
 
-    /* â”€â”€ stream â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+    /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ stream ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
     let range_header = ctx.hdr("range");
     let range = if range_header.is_empty() {
         None
@@ -4786,13 +5172,42 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // `plan_limit(pos, MB)` picks the largest `4096 << k` that divides `pos` and
     // does not cross a 1 MB boundary. For a 4096-only-aligned `pos` that can
     // collapse to 4 KB, and `fetch_range_once()` then has to SKIP `pos / 4 KB`
-    // chunks â€” for a seek to ~900 MB that is ~220,000 skipped parts, i.e. the
+    // chunks ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â for a seek to ~900 MB that is ~220,000 skipped parts, i.e. the
     // request hangs (measured: `bytes=900000000-` returned 0 bytes in 15 s).
     // 1 MB alignment makes every window start a legal full-size part, so a seek
     // costs at most one discarded chunk instead of a 220k-step walk.
     let aligned = (start / crate::telegram::MB) * crate::telegram::MB;
 
-    let mut target: DocTarget = match prepare_file_target(&file_id, file_size) {
+    let mut target: DocTarget = if file_id.is_empty() && read_only_msg > 0 {
+        // The origin named a message instead of sending: read it and stream from
+        // the document it returns. Costs one `messages.getMessages`, no relay.
+        match crate::mint::read_target(&bot_id, &short_code, read_only_msg as i32, read_only_peer).await {
+            Some(t) => {
+                log(
+                    "download target built from the origin's message id",
+                    &serde_json::json!({"short_code": short_code, "bot_id": bot_id, "msg_id": read_only_msg}),
+                );
+                t
+            }
+            None => {
+                record_refusal(
+                    ctx, started, 503, "MESSAGE_UNREADABLE",
+                    "The origin named a message this bot can no longer read.",
+                    &short_code,
+                    serde_json::json!({"msg_id": read_only_msg, "bot_id": bot_id}),
+                );
+                return json_response(
+                    503,
+                    &serde_json::json!({
+                        "ok": 0,
+                        "message": "The origin named a message this bot can no longer read.",
+                        "short_code": short_code,
+                    }),
+                );
+            }
+        }
+    } else {
+        match prepare_file_target(&file_id, file_size) {
         Ok(t) => t,
         Err(e) => {
             record_refusal(
@@ -4801,9 +5216,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             );
             return json_response(500, &serde_json::json!({"ok": 0, "message": e}));
         }
+        }
     };
 
-    // NO ALAC TRANSCODE â€” every file takes the byte-for-byte path below.
+    // NO ALAC TRANSCODE ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â every file takes the byte-for-byte path below.
     //
     // There used to be a branch here that pulled the whole `.m4a`, decoded ALAC
     // to ~150 MB of PCM and served it as WAV, because symphonia 0.5 has no ALAC
@@ -4816,20 +5232,20 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     //   * a cold cache was slower than the player's patience, so the track was
     //     skipped and the next one started;
     //   * the background warm-up answered 503 forever (`L5vw9B`).
-    // The same recording is indexed as FLAC â€” which every Android build plays
-    // natively and which streams raw with Range support â€” so the search ranking
+    // The same recording is indexed as FLAC ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which every Android build plays
+    // natively and which streams raw with Range support ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so the search ranking
     // now prefers the playable containers (see `fastdownloader_api_search_music`
     // on the origin) and `.m4a` is served like any other file. An AAC `.m4a`
     // plays natively; an ALAC one is no longer ranked first, and nothing tries
     // to transcode it.
 
     // Only the CLIENT comes from the slot: the pre-flight no longer draws its
-    // parts from that connection's `--inflight` budget â€” see [`PRIME_PARTS`] for
+    // parts from that connection's `--inflight` budget ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`PRIME_PARTS`] for
     // the measurement that made sharing it answer `503 parts busy` to a player's
     // first byte.
     let mut client = entry.pick_slot().0;
 
-    // `mut`, because a STALLED PART earns extra attempts â€” see the
+    // `mut`, because a STALLED PART earns extra attempts ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see the
     // `PART_STALL_PREFIX` arm: MadelineProto retries a part in place until the
     // client disconnects (`downloadPart()` has no attempt counter), and the
     // closest a bounded engine can get is "keep trying while the hard cap lasts".
@@ -4852,12 +5268,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // answered `FILE_REFERENCE_EXPIRED (400)` after ~140 s, the forced re-resolve
     // then returned a valid id, and the loop-top check compared against the
     // ORIGINAL 20 s deadline, broke out immediately, and the player got
-    // `410 FILE_REFERENCE_EXPIRED` â€” with a working reference sitting in `target`.
+    // `410 FILE_REFERENCE_EXPIRED` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â with a working reference sitting in `target`.
     let hard_deadline = preflight_started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
 
     // Prime with ONE chunk, never with `total`. `total` is the whole remaining
     // range, so a plain GET of a 4 GB file (which is what `<video>` sends on
-    // startup â€” no Range header) tried to download 4 GB into memory before the
+    // startup ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no Range header) tried to download 4 GB into memory before the
     // response headers were written: the player sat at `readyState 0 /
     // networkState 2` forever and Nuvio logged "still downloading data".
     // A Range request looked fine only because there `total` was already small.
@@ -4865,7 +5281,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // `aligned` and `start`, or the prime is discarded and the tail range stalls.
     let (skip0, prime_want) = prime_window(start, aligned, total, file_size);
     let _ = skip0;
-    // How many times a saturated connection has already been waited out â€” see
+    // How many times a saturated connection has already been waited out ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see
     // the `GATE_BUSY_PREFIX` arm below.
     let mut prime_busy = 0u32;
     // The window the NEXT prime attempt may spend. The first attempt gets the
@@ -4875,7 +5291,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let mut prime_wait = prime_gate_wait_secs();
     // CONSECUTIVE stalls in THIS request. A busy pool recovers by waiting, but a
     // stalled part is a dead socket, so the streak is the evidence that waiting
-    // and re-picking have already failed â€” see [`stall_needs_reconnect`].
+    // and re-picking have already failed ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`stall_needs_reconnect`].
     let mut stall_streak = 0u32;
     // One bot means `pick_slot()` has nowhere to rotate to, which is the install
     // that burned nine 12 s windows on one stall (measured: `pool_size: 1`).
@@ -4894,7 +5310,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             );
             break;
         }
-        // One prime at a time for this file â€” see [`prime_lock`]. Bounded, and on
+        // One prime at a time for this file ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`prime_lock`]. Bounded, and on
         // timeout the prime goes ahead anyway: waiting forever behind a sibling
         // range of the same track is worse than a little overlap.
         let prime_slot = prime_lock(if short_code.is_empty() {
@@ -4914,13 +5330,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         match fetch_prime_gated(&client, &target, aligned, prime_want, prime_wait, &bot_id).await {
             Ok(buf) => {
                 // The reference is PROVEN here, which is the earliest it can be
-                // proven â€” see [`mark_reference_verified`] for the measured loop
+                // proven ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see [`mark_reference_verified`] for the measured loop
                 // this breaks.
                 mark_reference_verified(&short_code, &bot_id, &file_id, file_size);
                 // THE FILE'S OWN HEADER, READ ONCE AND CACHED.
                 //
                 // A FLAC or ALAC sent as a Telegram `document` carries no Audio
-                // attribute, so nothing downstream knows how long it is â€” and
+                // attribute, so nothing downstream knows how long it is ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and
                 // every quality signal is derived from the length, so such a
                 // track could never present as hi-res. These bytes are already
                 // here (this is the 512 KB prime, for a FLAC header that ends at
@@ -4954,7 +5370,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // MEASURED 2026-11-09: `503 parts busy` was the single thing that
                 // turned a busy connection into a track that never played, because
                 // BitChord's reaction to a refused range is to restart the whole
-                // download from byte 0 â€” which is another body, more parts, and a
+                // download from byte 0 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which is another body, more parts, and a
                 // deeper queue. So one saturation is waited out and retried, and
                 // only the second one is refused. The hard deadline still bounds
                 // this, so a genuinely stuck connection cannot hold a worker.
@@ -4977,10 +5393,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         // only on client cancellation; its whole answer to
                         // `FloodWait`, `Timeout (-503)` and a reset socket is
                         // "wait, then ask again". A request whose FIRST BYTE has
-                        // not been sent is in the same position â€” nothing can be
-                        // corrupted by another attempt â€” so the honest bound is the
+                        // not been sent is in the same position ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â nothing can be
+                        // corrupted by another attempt ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so the honest bound is the
                         // hard cap, not a 12 s window. Measured on the phone: DC3
-                        // was reset for ~60 s (`dc candidate â€¦ step:` 8 â†’ 21) and a
+                        // was reset for ~60 s (`dc candidate ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ step:` 8 ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ 21) and a
                         // 4-attempt engine gave up inside the first blip.
                         max_attempts = stall_attempt_budget(attempt, max_attempts);
                     }
@@ -4994,7 +5410,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // stalled part now gets here in about 2 s.
                     let (next_client, _next_gate) = entry.pick_slot();
                     client = next_client;
-                    // â€¦BUT A ONE-BOT POOL HAS NOTHING TO ROTATE TO, and the pick
+                    // ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦BUT A ONE-BOT POOL HAS NOTHING TO ROTATE TO, and the pick
                     // above hands back the same dead session. MEASURED 2026-11-25
                     // (`short_code 96wp5L`, `pool_size: 1`): nine attempts of 12 s
                     // each on one socket that had stopped answering, with all 12
@@ -5033,7 +5449,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // spends ~2.2 s, and a silent wire is the one case where
                     // waiting longer is exactly what MadelineProto does. A one-bot
                     // pool has nowhere to rotate to, so the full window only buys
-                    // another 12 s of the same dead socket â€” it gets 3 s.
+                    // another 12 s of the same dead socket ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it gets 3 s.
                     // HONOUR THE WAIT THE SERVER ASKED FOR. A flood on a file part is
                     // not "come back in 12 s": MadelineProto measured that the next
                     // request after a FLOOD_WAIT_1/2 goes through, and over-waiting is
@@ -5073,7 +5489,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         &serde_json::json!({"short_code": short_code, "attempt": attempt}),
                     );
                     // CHANGE 1+2: the local re-send of `file_id` is the LAST rung
-                    // inside this call â€” the origin's `fresh=1` mint runs first, and
+                    // inside this call ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the origin's `fresh=1` mint runs first, and
                     // its `force=1&nocache=1` re-mint only when neither produced an id.
                     let Some(mut fresh) = resolve_bounded(
                         resolve_shortcode_fresh_from(&short_code, &bot_id, Some(file_id.as_str())),
@@ -5093,7 +5509,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     let mut retry_after = jnum(&fresh, "retry_after");
                     // The FORCED resolve can fail upstream while the plain one still
                     // works. Measured on the phone: every
-                    // `resolve-file?â€¦&force=1&nocache=1` answered **HTTP 503** while
+                    // `resolve-file?ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦&force=1&nocache=1` answered **HTTP 503** while
                     // `/api/resolve-shortcode` for the same short_code returned a
                     // valid file_id, so all four attempts re-tried the same expired
                     // reference and playback died with
@@ -5201,12 +5617,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // `503 {"ok":0,"message":"Server busy resolving file, please
                     // retry shortly.","retry_after":5}` when its relay is busy.
                     // Four attempts fired back-to-back all land inside that same
-                    // window (measured: 4 Ã— 503 in ~20 s, then
+                    // window (measured: 4 ÃƒÆ’Ã¢â‚¬â€ 503 in ~20 s, then
                     // `410 FILE_REFERENCE_EXPIRED`), so the wait it asks for is
                     // the difference between "plays" and "this title is broken".
                     if attempt < max_attempts {
                         // http_json() drops the body of a non-2xx, so the plugin's
-                        // own `retry_after` (5 s) is usually lost â€” fall back to a
+                        // own `retry_after` (5 s) is usually lost ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â fall back to a
                         // short linear backoff. Without it the four attempts run
                         // back-to-back (~2 s apart, measured) inside one "Server
                         // busy resolving file" window and the stream dies with 410.
@@ -5220,12 +5636,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         // The plugin has just said "busy, retry shortly" and named
                         // the wait. Sleeping here spends a first byte the player
                         // has already given up on: MEASURED 2026-11-09 on
-                        // `R1kYa6` (TUIDE Â· SUN KISS), two ranges answered 503
+                        // `R1kYa6` (TUIDE Ãƒâ€šÃ‚Â· SUN KISS), two ranges answered 503
                         // after **36 s** and **24 s** with `retry_after:5` in the
                         // answer we eventually sent. A player retries on that
                         // header in five seconds; waiting thirty-five to say it is
                         // the worst of both. MadelineProto does the same thing with
-                        // `FloodWaitError` â€” the wait is the caller's, not the
+                        // `FloodWaitError` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the wait is the caller's, not the
                         // transport's.
                         origin_busy = origin_busy.max(secs as i64);
                         log(
@@ -5238,7 +5654,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 }
                 // Not a reference error: a TRANSPORT reset. grammers reports it
                 // as `request error: read 0 bytes` / `reset by peer` /
-                // `broken pipe` â€” the TCP connection to the datacentre went away
+                // `broken pipe` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the TCP connection to the datacentre went away
                 // mid-read, which the file itself has nothing to do with.
                 //
                 // MEASURED 2026-11-08 from the live log: one music short_code
@@ -5264,7 +5680,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     );
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                     // A retry that survived a dead connection is progress, so it
-                    // gets its own window (bounded by the hard cap) â€” same rule as
+                    // gets its own window (bounded by the hard cap) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â same rule as
                     // the reference-expiry path above.
                     preflight_deadline = (std::time::Instant::now()
                         + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS))
@@ -5293,9 +5709,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // Same answer as saturation, and for the same reason: the origin is busy
         // for a few seconds, so `500` ("this track is broken") is the one thing
         // the client must not be told. MEASURED 2026-11-09 on `R1kYa6`
-        // (TUIDE Â· SUN KISS): the pre-flight spent 27 s inside the resolve ladder
+        // (TUIDE Ãƒâ€šÃ‚Â· SUN KISS): the pre-flight spent 27 s inside the resolve ladder
         // while `resolve-file` answered 503 with `retry_after:5`, gave up, and
-        // answered `500` â€” the player re-requested the same range straight after
+        // answered `500` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the player re-requested the same range straight after
         // and it played, which reads to a listener as the track looping.
         if origin_busy > 0 || err.message.contains("-503") {
             let retry_after = origin_busy.clamp(2, 10) as u64;
@@ -5448,7 +5864,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         if is_auth_failure(&err.message) {
             mark_session_bad(&bot_id, &err.message);
         }
-        // THE ORIGIN IS UNREACHABLE â€” say so, and say it ONCE.
+        // THE ORIGIN IS UNREACHABLE ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â say so, and say it ONCE.
         //
         // MEASURED 2026-11-09, local log while BitChord walked a track in 32 KB
         // ranges: one `/resolve-file` timeout armed the origin gate, and every
@@ -5458,7 +5874,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         //   download failed {"error":"FILE_REFERENCE_EXPIRED (400)"}
         //   download refused {"http_status":503,"stage":"FILE_REFERENCE_EXPIRED"}
         //
-        // â€” a DEAD REFERENCE reported for a file that is perfectly fine, because
+        // ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a DEAD REFERENCE reported for a file that is perfectly fine, because
         // the reference could not be refreshed. Meanwhile four attempts burned
         // 1 + 2 + 3 s inside the blackout. The honest answer is the wait itself:
         // `Retry-After` equal to what is left of the gate, which a player obeys.
@@ -5587,7 +6003,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         );
     }
 
-    /* â”€â”€ commit headers, then stream â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+    /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ commit headers, then stream ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let target_for_task = target.clone();
     // The whole connection pool, not one slot: a single stream must STRIPE its
@@ -5604,9 +6020,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     }
     // `?lane=<api_id>` pins this response to ONE lane.
     //
-    // It exists so one lane can be measured inside a multi-lane process — the
+    // It exists so one lane can be measured inside a multi-lane process Ã¢â‚¬â€ the
     // spike that decides "do lanes stack in one process" needs two requests
-    // pinned to two lanes, not two builds — and so an operator can A/B a lane
+    // pinned to two lanes, not two builds Ã¢â‚¬â€ and so an operator can A/B a lane
     // that reports congestion without editing the pool.
     let pinned_lane: Option<i32> = ctx
         .qs("lane")
@@ -5631,7 +6047,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         let _stream_permit = stream_permit;
         // Same lifetime rule for the per-client slot: the counter must cover the
         // LIVE BODY, so it is released when this task ends, not when the handler
-        // returned. That end is prompt but NOT instant â€” `tx.is_closed()` is checked
+        // returned. That end is prompt but NOT instant ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â `tx.is_closed()` is checked
         // before the next window fetch, so a cancelled body (a seek, a closed tab)
         // can hold its slot for up to one window. The default title cap is 8 rather
         // than 1 or 2 for exactly that reason: overlap must never be able to look
@@ -5641,17 +6057,17 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         let _activity = ActivityGuard::new(&ACTIVE_STREAMS);
         let _titles = TitleGuard::new(&short_code_for_task);
         // PIPELINE the parts: fetch up to `stream_prefetch()` of them at once and
-        // emit them IN ORDER (`StreamExt::buffered`), which is the whole contract —
+        // emit them IN ORDER (`StreamExt::buffered`), which is the whole contract Ã¢â‚¬â€
         // a later part that lands early waits, nothing is reordered or dropped.
         // Fetching one part at a time made every 512 KB pay a full Telegram
-        // round-trip â€” measured ~870 KiB/s, below what a 1080p stream needs, so the
+        // round-trip ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured ~870 KiB/s, below what a 1080p stream needs, so the
         // player sat at `readyState 2 / networkState 2` and reported a stall.
         //
         // The DEPTH is per RESPONSE: `--stream-prefetch`, default 20 parts, and `1`
         // is the sequential escape hatch the same file can be A/B'd against. The
         // per-connection `--inflight` gate and the bot's learned window still bound
         // the real parts in flight, so asking for more fills the pipe instead of
-        // raising load — it cannot bypass either one.
+        // raising load Ã¢â‚¬â€ it cannot bypass either one.
         let prefetch = stream_prefetch();
         use futures_util::StreamExt as _;
 
@@ -5689,19 +6105,19 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             let mut p = aligned + plen;
             // `+ skip`: the windows start at an ALIGNED base, so they must cover
             // the bytes discarded before `start` as well. Without it every seek
-            // answered `total - skip` bytes â€” up to 1 MB SHORT of the
+            // answered `total - skip` bytes ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â up to 1 MB SHORT of the
             // Content-Length we just sent, and a player reads a short body as a
             // truncated stream (the "buffers after fast-forward" symptom).
             let mut rem = remaining + skip as u64;
             let mb = crate::telegram::MB;
             // Finish the CURRENT 1 MB window first, so every later window starts on
-            // an exact 1 MB boundary â€” full-size Telegram parts.
+            // an exact 1 MB boundary ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â full-size Telegram parts.
             //
             // This used to be `plen < mb`, which silently skipped the step whenever
             // the prime crossed a whole window. `prime_window()` now fetches
             // `skip0 + PRIME` (up to ~1.5 MB), so `p` could stay unaligned;
             // `plan_limit()` then collapses the part size to 4 KB and one 1 MB
-            // window costs 256 parts instead of 2 â€” measured as the "speed is not
+            // window costs 256 parts instead of 2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured as the "speed is not
             // full speed" regression after the tail-range fix.
             //
             // MadelineProto keeps the same invariant: `downloadToCallable()` plans
@@ -5728,7 +6144,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         }
         // The plan above is in 1 MB windows so every later window starts on an
         // exact 1 MB boundary (full-size legal parts). The PIPELINE counts parts, so
-        // cut them here — same bytes, same order, scheduled further ahead.
+        // cut them here Ã¢â‚¬â€ same bytes, same order, scheduled further ahead.
         let plan = plan_parts(plan);
 
         // STRIPE the windows across the bot's connections instead of pinning the
@@ -5737,7 +6153,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // This is the throughput fix, and it is NOT the same thing as the pipeline
         // depth. MEASURED from a phone with a 240-250 ms RTT to the remote: ONE
         // connection tops out at ~0.4-0.5 MB/s whatever the destination and
-        // whatever the depth â€” Telegram direct 0.33-0.38 MB/s, and the Heroku
+        // whatever the depth ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Telegram direct 0.33-0.38 MB/s, and the Heroku
         // addon (which is itself next to Telegram and measured 4.85 MB/s from a
         // wired PC) 0.49 MB/s from that same phone. That is a TCP window/BDP
         // limit (`window / RTT`), so the only way past it is parallel connections:
@@ -5747,12 +6163,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // connection.
         // The target is SHARED, because a `file_reference` can die in the middle
         // of a body and a refreshed one has to reach every window still queued.
-        // ── which lanes may serve THIS body ────────────────────────────────
+        // Ã¢â€â‚¬Ã¢â€â‚¬ which lanes may serve THIS body Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
         //
         // The preflight proved ONE lane (lane 1: the process pool). Every other
         // enabled lane boots its bot and mints its own `file_reference` here, in
         // parallel. A lane that cannot mint is left out rather than failing the
-        // body — with one lane left this is the pre-lane path exactly.
+        // body Ã¢â‚¬â€ with one lane left this is the pre-lane path exactly.
         //
         // A body addressed by a `file_id` alone has no short code to mint from,
         // so it stays single-lane by construction.
@@ -5783,7 +6199,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // BOUNDED, PER LANE. A lane that cannot boot its bot or mint a
                 // reference must cost this body nothing: the primed head has
                 // already been sent, so a `join_all` that waits on one wedged
-                // lane stops the body dead after its first 512 KB — with no error
+                // lane stops the body dead after its first 512 KB Ã¢â‚¬â€ with no error
                 // to explain it. MEASURED 2026-11-27: a six-lane body delivered
                 // exactly the primed 512 KB and then hung for 60 s with an empty
                 // error log, while the same body pinned to lane 1 ran at 3 MB/s.
@@ -5827,15 +6243,15 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         }
                     }
                 });
-                // START THE BODY ON THE FIRST LANES THAT MINT — do not wait for all.
+                // START THE BODY ON THE FIRST LANES THAT MINT Ã¢â‚¬â€ do not wait for all.
                 //
                 // This was `join_all(futures)`, i.e. the first byte waited for the
                 // SLOWEST lane, each capped at 6 s. Measured 2026-11-30 on a fresh
                 // short code: 8 lanes, every one logging
-                // `local refresh timed out … source=lane_direct timeout_secs=6`,
-                // first byte 17.3–18.0 s; the same code's second Play 0.34–0.52 s.
+                // `local refresh timed out Ã¢â‚¬Â¦ source=lane_direct timeout_secs=6`,
+                // first byte 17.3Ã¢â‚¬â€œ18.0 s; the same code's second Play 0.34Ã¢â‚¬â€œ0.52 s.
                 // A lane that has not minted cannot serve a part, so waiting for it
-                // buys nothing at the start — it only delays the first byte. Take
+                // buys nothing at the start Ã¢â‚¬â€ it only delays the first byte. Take
                 // what is ready inside a short grace (a warm body's lanes all land in
                 // 300-600 ms, so nothing is lost there) and start.
                 const LANE_MINT_GRACE_MS: u64 = 2_500;
@@ -5945,10 +6361,16 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         let started = std::time::Instant::now();
                         // A part that never returns must not hold the body: the
                         // order is strict (`buffered`), so one wedged fetch is a
-                        // frozen stream with an empty error log. Bounded, then the
-                        // ladder below fails it over.
+                        // frozen stream with an empty error log.
+                        //
+                        // This is the BACKSTOP, and it is deliberately looser
+                        // than the fetch's own deadline: `fetch_part_windowed`
+                        // bounds the fetch itself (so the stalled connection is
+                        // recorded and parked), while this one also covers the
+                        // wait for a part slot, which happens before the fetch
+                        // and is otherwise unbounded.
                         let fetched = tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
+                            std::time::Duration::from_secs(PART_FETCH_TIMEOUT_SECS + 5),
                             fetch_part_windowed(&io.entry, &io.bot, &target, p, w),
                         )
                         .await;
@@ -5956,11 +6378,18 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                             Ok(r) => r,
                             Err(_) => {
                                 log(
-                                    "lane part timed out - failing it over",
-                                    &serde_json::json!({"api_id": io.lane.api_id, "pos": p}),
+                                    "part never started - the slot queue outlasted the backstop",
+                                    &serde_json::json!({
+                                        "api_id": io.lane.api_id,
+                                        "pos": p,
+                                        "secs": PART_FETCH_TIMEOUT_SECS + 5,
+                                    }),
                                 );
                                 Err(crate::telegram::GramErr {
-                                    message: "part timed out after 30s".to_string(),
+                                    message: format!(
+                                        "part never started: queued {}s for a part slot",
+                                        PART_FETCH_TIMEOUT_SECS + 5
+                                    ),
                                     transport: true,
                                     ..Default::default()
                                 })
@@ -5975,7 +6404,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 io.bytes_served
                                     .fetch_add(v.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                                // One line per part — for a throughput
+                                // One line per part Ã¢â‚¬â€ for a throughput
                                 // investigation, not for a support session: at
                                 // 30 parts/s this is the call that halved the
                                 // measured rate (see `log::trace_log`).
@@ -6098,7 +6527,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                     }
                                 }
                                 // A flood belongs to ONE bot: record it on that bot
-                                // (so the LOGIN gate honours it — the same record
+                                // (so the LOGIN gate honours it Ã¢â‚¬â€ the same record
                                 // `boot()` refuses a re-login with) and cool the
                                 // lane, so its parts fail over instead of stalling.
                                 if let Some(secs) = e.flood_wait {
@@ -6203,7 +6632,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             // with a second stream open). Dropping this task drops every in-flight
             // part future, so a cancelled body abandons the read-ahead instead of
             // waiting for it to land.
-            // `is_closed()` is a plain non-blocking check â€” deliberately
+            // `is_closed()` is a plain non-blocking check ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â deliberately
             // NOT a `select!`, which could end a body while the client is still
             // reading and make playback look slow instead.
             if tx.is_closed() {
@@ -6352,13 +6781,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         .unwrap_or_else(|_| json_response(500, &serde_json::json!({"ok": 0, "message": "response build failed"})))
 }
 
-// The ALAC â†’ WAV transcoder lived here (`probe_codec`, `serve_alac`,
+// The ALAC ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ WAV transcoder lived here (`probe_codec`, `serve_alac`,
 // `write_wav_cache`, `alac_serve_cached`, `alac_wav_path`, `is_alac_target`).
 // It is GONE on purpose: it existed only to make an ALAC `.m4a` playable, and
 // the same recordings are indexed as FLAC, which streams raw with Range support
 // and plays on every Android build. Keeping it meant a codec probe that could
 // not tell "not ALAC" from "could not read the file", which served raw ALAC as
-// `audio/mp4` to a player that cannot decode it â€” the "track does not play" bug.
+// `audio/mp4` to a player that cannot decode it ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the "track does not play" bug.
 // `crate::audio` still owns `mp4_audio_fourcc` and the WAV helpers, which the
 // engine's own audio-probe diagnostics use.
 
@@ -6416,7 +6845,7 @@ mod tests {
     }
 
     /// Measured on `OFiNzc`: the origin said `application/zip`, so the old path
-    /// answered ZIP + `â€¦.001.mp4`. The bytes say Matroska; the name must follow.
+    /// answered ZIP + `ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦.001.mp4`. The bytes say Matroska; the name must follow.
     #[test]
     fn retype_media_fixes_the_zip_mkv_part() {
         let (name, mime) = retype_media("Show.mkv.001.mp4", Container::Matroska);
@@ -6484,7 +6913,7 @@ mod tests {
     /// The stream URL advertises `.wav` for an ALAC source, but the PAYLOAD
     /// names the file that will actually be read. If the renamed `.wav` leaks
     /// into the payload, this says "not ALAC" and the raw MP4 goes out under
-    /// `content-type: audio/wav` â€” the player's "stream unavailable".
+    /// `content-type: audio/wav` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the player's "stream unavailable".
     #[test]
     fn stream_filename_and_mime_fallbacks() {
         let name = stream_filename("video", "video/mp4");
@@ -6635,7 +7064,7 @@ mod tests {
     /// This is the bug that made BitChord sit on "upgrading quality" forever: the
     /// pre-flight and every live body shared one `--inflight` budget, so a
     /// player's first byte queued behind a full pipeline, waited
-    /// `PRIME_GATE_WAIT_SECS`, and got `503 parts busy` â€” after which the app
+    /// `PRIME_GATE_WAIT_SECS`, and got `503 parts busy` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â after which the app
     /// restarted the download from byte 0. Reproduced and fixed against
     /// `node tools/probe_music_ranges.mjs --bodies 10 --read-mb 12`, which
     /// answered `503 110B ttfb 12050ms` before and `206 983040B` after. This
@@ -6688,7 +7117,7 @@ mod tests {
     /// The one behaviour this change exists for: an outage must not be reported as a
     /// client error, because the player does not retry a 400.
     /// Only a broken auth KEY quarantines a bot. A dead `file_reference` is
-    /// per-send and a transport reset is per-connection â€” neither should cost the
+    /// per-send and a transport reset is per-connection ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â neither should cost the
     /// bot 30 minutes of work.
     /// A split prime costs TWO permits while it runs, so it must not run when the
     /// pool cannot afford both.
@@ -6696,7 +7125,7 @@ mod tests {
     /// 2026-11-13 phone log, one bot, one 552 MB episode: three stalls 80 s apart,
     /// every one `parts busy` after the full window, while the player held several
     /// ranges open on the same file. Under that pressure the split is what emptied
-    /// the pool â€” the bytes are byte-identical either way, only the latency trade
+    /// the pool ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the bytes are byte-identical either way, only the latency trade
     /// changes, so starvation has to win.
     #[test]
     fn a_split_prime_is_refused_when_the_pool_cannot_afford_two() {
@@ -6704,7 +7133,7 @@ mod tests {
         assert!(prime_split_allowed(2), "two free permits are exactly enough");
         assert!(
             !prime_split_allowed(1),
-            "one free permit must fetch serially â€” a split would queue its own second part"
+            "one free permit must fetch serially ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a split would queue its own second part"
         );
         assert!(!prime_split_allowed(0), "an empty pool must never split");
     }
@@ -6772,7 +7201,7 @@ mod tests {
     /// 79 MB): grammers answered `SenderPoolRunner was dropped during retry at
     /// send`, `is_transport_reset()` matched none of its TCP phrasings, so the
     /// part ladder stopped after the first attempt and the pre-flight gave up
-    /// with `500 DOWNLOAD_FAILED` after 5.2 s â€” the one status a player never
+    /// with `500 DOWNLOAD_FAILED` after 5.2 s ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the one status a player never
     /// retries, which reads to the user as "this file is broken".
     #[test]
     fn a_dropped_sender_pool_runner_is_a_retryable_stall() {
@@ -6791,7 +7220,7 @@ mod tests {
         // First attempt stalls: the budget grows past the original 4.
         assert_eq!(stall_attempt_budget(1, 4), 1 + PRIME_STALL_EXTRA_ATTEMPTS);
         assert!(stall_attempt_budget(1, 4) > 4, "a stall must buy more tries");
-        // It only ever grows â€” a later stall cannot shrink it.
+        // It only ever grows ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a later stall cannot shrink it.
         assert_eq!(stall_attempt_budget(9, 4), 9 + PRIME_STALL_EXTRA_ATTEMPTS);
         // An already-generous budget is left alone.
         assert_eq!(stall_attempt_budget(1, 20), 20);
@@ -6801,7 +7230,7 @@ mod tests {
     ///
     /// MEASURED 2026-11-25 (`short_code 96wp5L`, `pool_size: 1`): rotating the
     /// worker re-picked the same dead session nine times, at 12 s each, while all
-    /// 12 permits were free â€” the player hung instead of playing.
+    /// 12 permits were free ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the player hung instead of playing.
     #[test]
     fn a_stalled_part_on_a_one_bot_pool_needs_a_reconnect() {
         assert!(stall_needs_reconnect(true, 2, 1));
@@ -6811,7 +7240,7 @@ mod tests {
         // not worth dropping the session.
         assert!(!stall_needs_reconnect(true, 1, 1));
         // With a second bot there is somewhere to rotate to, so nothing is
-        // evicted â€” that path must keep behaving exactly as it did.
+        // evicted ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that path must keep behaving exactly as it did.
         assert!(!stall_needs_reconnect(true, 2, 2));
         assert!(!stall_needs_reconnect(true, 9, 8));
         // A saturated pool is not a dead session and must never evict a bot.
@@ -6823,7 +7252,7 @@ mod tests {
     ///
     /// `starts_with` is what routes every one of these decisions, so a prefix that
     /// is a prefix of the other would send a stalled part down the "wait, the pool
-    /// is saturated" arm â€” which is exactly the confusion this pair exists to end.
+    /// is saturated" arm ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which is exactly the confusion this pair exists to end.
     #[test]
     fn a_stalled_part_and_an_empty_pool_are_different_errors() {
         assert_ne!(GATE_BUSY_PREFIX, PART_STALL_PREFIX);
@@ -6899,7 +7328,7 @@ mod tests {
     }
 
     /// With no flood recorded, an env-supplied bot that has not logged in yet is
-    /// still a legitimate candidate â€” a fresh dyno must be able to boot one.
+    /// still a legitimate candidate ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a fresh dyno must be able to boot one.
     #[test]
     fn a_sessionless_env_bot_is_usable_when_no_flood_is_armed() {
         let pool = vec!["bot_env".to_string()];
@@ -6958,57 +7387,73 @@ mod tests {
 
     /* learned per-bot part window -------------------------------------------- */
 
-    /// A window starts at the two requests one media socket carries: the third
-    /// part waits, and the first release admits exactly one more.
+    /// A window starts at ONE part (MadelineProto's `$fileWindow = 1.0`): the
+    /// second part waits, and the first release admits exactly one more.
     #[test]
-    fn a_file_window_starts_at_two_and_makes_the_third_part_wait() {
+    fn a_file_window_starts_at_one_and_makes_the_second_part_wait() {
         let mut w = FileWindow::new();
-        assert_eq!(w.limit(), 2, "MadelineProto's media-socket budget");
+        assert_eq!(w.limit(), 1, "MP starts the file window at one request");
         assert!(w.try_acquire());
-        assert!(w.try_acquire());
-        assert!(!w.try_acquire(), "a third part must wait for a release");
+        assert!(!w.try_acquire(), "a second part must wait for a release");
         w.release();
         assert!(w.try_acquire(), "the freed slot admits the queued part");
         assert!(!w.try_acquire());
     }
 
-    /// One more slot per full window of answers â€” never more than one, and only
-    /// while the window is saturated, so an idle bot does not creep to the cap.
+    /// Growth is `1/window` per saturated window of answers, and only while the
+    /// window is saturated Ã¢â‚¬â€ so an idle bot does not creep to the cap, and a busy
+    /// one takes many windows to reach it.
+    ///
+    /// The curve is the point: additive growth (what this replaced) jumped
+    /// 2 Ã¢â€ â€™ 20 in about seventeen seconds and let one response own every part the
+    /// DC would take.
     #[test]
-    fn a_file_window_grows_one_per_saturated_window_of_answers() {
-        // One answer against a half-empty window proves nothing about demand.
-        let mut idle = FileWindow::new();
+    fn a_file_window_grows_by_one_over_the_window_not_by_one() {
+        // One answer against a half-empty window proves nothing about demand: at
+        // a window of 4.0 a single in-flight part is clearly not saturation.
+        let mut idle = FileWindow::with_cap(8);
+        idle.window = 4.0;
         assert!(idle.try_acquire());
         idle.on_answer();
-        assert_eq!(idle.limit(), 2, "an idle window must not grow");
+        assert_eq!(idle.limit(), 4, "an unsaturated window must not grow");
 
+        // A saturating answer at window 1.0 admits 1.0 -> 2.0.
         let mut w = FileWindow::new();
         assert!(w.try_acquire());
+        w.on_answer();
+        assert_eq!(w.limit(), 2, "1 + 1/1 = 2.0");
+
+        // Saturate window 2.0: two answers, landing on 2.5 Ã¢â‚¬â€ still TWO parts of
+        // gateway, because the limit truncates.
         assert!(w.try_acquire());
         w.on_answer();
         assert_eq!(w.limit(), 2, "one answer is not a 2-wide window");
         w.on_answer();
-        assert_eq!(w.limit(), 3, "two answers filled the 2-wide window");
+        assert!((w.window - 2.5).abs() < 1e-4, "2 + 1/2 = 2.5, got {}", w.window);
+        assert_eq!(w.limit(), 2, "2.5 truncates to 2, so the extra slot is headroom");
 
-        // The next window is three answers wide.
-        assert!(w.try_acquire());
+        // Two more saturated answers: 2.5 + 0.4 = 2.9, still two parts.
         w.on_answer();
         w.on_answer();
-        assert_eq!(w.limit(), 3, "two answers are not a 3-wide window");
-        w.on_answer();
-        assert_eq!(w.limit(), 4);
+        assert!((w.window - 2.9).abs() < 1e-3, "2.5 + 1/2.5 = 2.9, got {}", w.window);
+        assert_eq!(w.limit(), 2, "2.9 still truncates to 2");
 
-        // And growth stops at the cap, never above it.
-        for _ in 0..64 {
+        // And two more: 2.9 + 0.345 = 3.24 Ã¢â‚¬â€ an integer after four full windows.
+        w.on_answer();
+        w.on_answer();
+        assert_eq!(w.limit(), 3, "3.24 truncates to 3");
+
+        // Growth stops at the cap, never above it.
+        for _ in 0..400 {
             while w.try_acquire() {}
             w.on_answer();
             w.release();
         }
-        assert_eq!(w.limit(), FILE_WINDOW_MAX);
+        assert_eq!(w.limit(), FILE_WINDOW_MAX, "the cap holds");
 
         // `--inflight` below the cap is a hard ceiling, not a starting point.
         let mut small = FileWindow::with_cap(3);
-        for _ in 0..64 {
+        for _ in 0..400 {
             while small.try_acquire() {}
             small.on_answer();
             small.release();
@@ -7016,35 +7461,44 @@ mod tests {
         assert_eq!(small.limit(), 3, "the process inflight wins over the cap");
     }
 
-    /// A rejection halves the window with a floor of ONE part, and a window that
-    /// is already at one stays there.
+    /// A rejection halves the window with a floor of ONE part, at most once per
+    /// window of answers Ã¢â‚¬â€ MP's guard, so one burst of twenty rejections cannot
+    /// collapse the ceiling in a single tick.
     #[test]
-    fn a_file_window_halves_on_a_reject_with_a_floor_of_one() {
+    fn a_file_window_halves_on_a_reject_at_most_once_per_window_of_answers() {
         let mut w = FileWindow::new();
-        for _ in 0..64 {
+        for _ in 0..400 {
             while w.try_acquire() {}
             w.on_answer();
             w.release();
         }
         assert_eq!(w.limit(), FILE_WINDOW_MAX);
+
+        // The first rejection is always allowed to halve (MP starts the counter
+        // at INF) Ã¢â‚¬â€ and it halves the IN-FLIGHT count, not the window alone.
+        w.on_reject();
+        assert!(w.window <= 4.0, "min(window, in_flight) / 2, got {}", w.window);
+        let after_first = w.window;
+
+        // A second rejection in the same window of answers must NOT halve again.
+        w.on_reject();
+        assert!((w.window - after_first).abs() < 1e-4, "the guard holds the window");
+
+        // The floor is one part, never zero.
         for _ in 0..64 {
-            w.release();
+            w.answers_since_decrease = f32::INFINITY;
+            w.on_reject();
         }
-        w.on_reject();
-        assert_eq!(w.limit(), 4);
-        w.on_reject();
-        assert_eq!(w.limit(), 2);
-        w.on_reject();
-        assert_eq!(w.limit(), 1);
-        w.on_reject();
-        assert_eq!(w.limit(), 1, "the floor is one part, never zero");
+        assert_eq!(w.limit(), 1, "the floor is one part");
 
         // A halving below the parts already out must not corrupt the count.
-        let mut held = FileWindow::new();
+        let mut held = FileWindow::with_cap(8);
+        held.window = 4.0;
+        held.answers_since_decrease = f32::INFINITY;
         assert!(held.try_acquire());
         assert!(held.try_acquire());
         held.on_reject();
-        assert_eq!(held.limit(), 1);
+        assert_eq!(held.limit(), 1, "min(4, 2) / 2 = 1");
         assert!(!held.try_acquire(), "two parts are still out");
         held.release();
         assert!(!held.try_acquire(), "one part is still out");
@@ -7052,8 +7506,116 @@ mod tests {
         assert!(held.try_acquire());
     }
 
-    /// The window's ceiling is the PROCESS part budget, not one connection's.
+    /// A body fills the window MINUS the reserve, and a pre-flight may take the
+    /// reserve: that is the whole point of keeping it.
+    #[test]
+    fn a_body_cannot_take_the_slots_reserved_for_a_seek() {
+        let mut w = FileWindow::with_cap(20);
+        w.window = 12.0;
+        assert_eq!(w.limit(), 12, "the window the DC tolerates");
+        assert_eq!(w.body_limit(), 10, "12/4 = 3, capped at 2, so two are free");
+
+        let mut taken = 0;
+        while w.try_acquire_body() {
+            taken += 1;
+        }
+        assert_eq!(taken, 10, "the read-ahead stops two short");
+
+        // The pre-flight still gets in — twice — and no further.
+        assert!(w.try_acquire(), "a first byte may use the reserve");
+        assert!(w.try_acquire(), "both reserved slots");
+        assert!(!w.try_acquire(), "but never past the learned window");
+
+        // A small window is not gutted: below 8 the reserve is under two slots.
+        let mut small = FileWindow::with_cap(8);
+        small.window = 2.0;
+        assert_eq!(small.body_limit(), 2, "2/4 = 0, so nothing is withheld");
+        small.window = 8.0;
+        assert_eq!(small.body_limit(), 6, "8/4 = 2");
+        small.window = 1.0;
+        assert_eq!(small.body_limit(), 1, "a window of one still admits the body");
+    }
+
+    /// A window that is full AND motionless is wedged, and freeing it is the
+    /// only recovery a `parts busy` answer can reach: no rejection halves it, the
+    /// part timeout only RELEASES, and the lane is never judged sick for it.
+    #[test]
+    fn a_full_window_is_wedged_only_after_it_stops_moving() {
+        let mut w = FileWindow::with_cap(8);
+        w.window = 2.0;
+        assert_eq!(w.limit(), 2);
+        assert!(w.try_acquire());
+        assert!(w.try_acquire());
+        assert!(
+            !w.stuck(FILE_WINDOW_STUCK_SECS),
+            "a window that just moved is busy, not wedged"
+        );
+        w.last_progress = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(FILE_WINDOW_STUCK_SECS + 1))
+            .expect("an Instant this recent can always be aged");
+        assert!(w.stuck(FILE_WINDOW_STUCK_SECS), "full and silent for 11 s");
+
+        w.reset_stuck();
+        assert_eq!(w.in_flight, 0, "nothing it counted can still finish");
+        assert_eq!(w.limit(), 1, "2.0 / 2 = 1.0, and it backs off like a rejection");
+        assert!(!w.stuck(FILE_WINDOW_STUCK_SECS), "a reset window is fresh");
+        assert!(w.try_acquire(), "the waiter that healed it gets in");
+    }
+
+    /// A part that outlives its own deadline has to look like a WIRE fault, or
+    /// neither learner reacts: `window_rejects` decides whether the window
+    /// halves, and the same `transport` flag is what parks the connection.
     ///
+    /// That is the whole point of moving the deadline inside the fetch Ã¢â‚¬â€ when
+    /// the caller owned it, the dropped future only released its slot, so a DC
+    /// stalling every part halved nothing and parked nothing.
+    #[test]
+    fn a_part_deadline_is_a_transport_reject() {
+        let e = part_timeout_error();
+        assert!(e.transport, "retryable, and parkable");
+        assert!(window_rejects(&e), "the window must halve on it");
+        assert!(!e.file_reference, "the file is not the fault");
+        assert!(e.flood_wait.is_none(), "nor the account");
+        assert!(
+            e.message.contains(&PART_FETCH_TIMEOUT_SECS.to_string()),
+            "the message must name the deadline: {}",
+            e.message
+        );
+        // It is not a stall-prefix error: a stall says the pool was FREE and the
+        // wire was dead, while this one says the fetch was still outstanding.
+        assert!(!e.message.starts_with(PART_STALL_PREFIX));
+        assert!(!e.message.starts_with(GATE_BUSY_PREFIX));
+    }
+
+    /// The shared-map heal fires once, not once per waiter: the second one must    /// find a fresh window rather than halving it again.
+    #[test]
+    fn the_shared_map_heals_a_wedged_window_exactly_once() {
+        let key = "wedged-window-heal-test";
+        let mut filled = 0;
+        while file_window_try(key, true) {
+            filled += 1;
+        }
+        assert!(filled >= 1, "the window admitted at least one part");
+        {
+            let mut map = file_windows();
+            let w = map
+                .get_mut(&file_window_key(key))
+                .expect("the fill above created the window");
+            w.last_progress = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(FILE_WINDOW_STUCK_SECS + 1))
+                .expect("an Instant this recent can always be aged");
+        }
+        let (held, from, to) = file_window_reset_stuck(key).expect("it was wedged");
+        assert_eq!(held, filled, "it reports what it freed");
+        assert_eq!(to, (from / 2).max(1), "halved, like a reject");
+        assert!(
+            file_window_reset_stuck(key).is_none(),
+            "the second waiter must not halve it again"
+        );
+        assert!(file_window_try(key, true), "and the freed slot is usable");
+    }
+
+    /// The window's ceiling is the PROCESS part budget, not one connection's.    ///
     /// This is the whole reason a read-ahead can work at all: with
     /// `min(FILE_WINDOW_MAX, inflight)` a bot was pinned to `--inflight` (2)
     /// parts, so a response asking for 20 got 2 and 14 of the 16 sockets stayed
@@ -7084,7 +7646,7 @@ mod tests {
     /// nothing above 32 (the process budget's shape) is believed.
     #[test]
     fn the_stream_prefetch_depth_is_clamped_to_the_supported_range() {
-        assert_eq!(DEFAULT_STREAM_PREFETCH, 20, "MadelineProto's downloadParallelChunks");
+        assert_eq!(DEFAULT_STREAM_PREFETCH, 12, "measured 2026-12-01: 20 left a seek nothing to take");
         assert_eq!(MAX_STREAM_PREFETCH, 32);
         assert_eq!(clamp_prefetch(0), 1, "0 would stop the body");
         assert_eq!(clamp_prefetch(1), 1, "1 = one part at a time");
@@ -7127,7 +7689,7 @@ mod tests {
             // A FULL part is exactly ONE `upload.getFile`: handing it to
             // `fetch_range_core()` cannot collapse it into several 4 KB chunks.
             // A partial tail (the window's last bytes) may need two aligned
-            // requests — the same two the old window-level code asked for, because
+            // requests Ã¢â‚¬â€ the same two the old window-level code asked for, because
             // Telegram's limit must be a power-of-two multiple of 4096.
             let one_request = crate::telegram::plan_limit(*pos, *want);
             assert!(one_request > 0);
@@ -7166,44 +7728,33 @@ mod tests {
         assert_eq!(delivered, mb + chunk - 4096);
     }
 
-    /// A rejection restarts the growth count: answers counted against the old,
-    /// larger limit must not grow the new one early.
+    /// A rejection discards the growth count: answers counted against the old,
+    /// larger window must not grow the new one early.
     #[test]
     fn a_reject_restarts_the_growth_window() {
-        let mut w = FileWindow::new();
-        for _ in 0..64 {
-            while w.try_acquire() {}
-            w.on_answer();
-            w.release();
-        }
-        assert_eq!(w.limit(), FILE_WINDOW_MAX);
-        // Five answers against the (capped) 8-wide window: still short of it.
-        for _ in 0..5 {
-            while w.try_acquire() {}
-            w.on_answer();
-            w.release();
-        }
-        assert_eq!(w.limit(), FILE_WINDOW_MAX);
-
-        // A rejection halves to 4 and must discard those five answers.
-        for _ in 0..64 {
-            w.release();
-        }
-        w.on_reject();
+        let mut w = FileWindow::with_cap(8);
+        w.window = 4.0;
         assert_eq!(w.limit(), 4);
-        // Three answers against a 4-wide window stay short of it. With the stale
-        // count (5 + 1 already >= 4) the FIRST of them would have grown it.
         for _ in 0..3 {
-            while w.try_acquire() {}
-            w.on_answer();
-            w.release();
+            assert!(w.try_acquire());
         }
-        assert_eq!(w.limit(), 4, "growth must not resume from the stale count");
-        // The fourth answer completes the new window and earns the next slot.
+        // Halving needs a window of answers since the last one (MP's guard), so
+        // this is the full window it is allowed to act on.
+        w.answers_since_decrease = f32::INFINITY;
+        w.on_reject();
+        assert_eq!(w.limit(), 1, "min(4, 3) / 2 = 1.5, truncated to 1");
+        assert_eq!(w.answers_since_grow, 0, "the stale count is discarded");
+
+        // One saturated answer on the new 1.5-wide window grows it again Ã¢â‚¬â€ from
+        // 1.5, not from the old 4.0.
         while w.try_acquire() {}
         w.on_answer();
-        w.release();
-        assert_eq!(w.limit(), 5);
+        assert!(
+            (w.window - 2.1667).abs() < 1e-3,
+            "1.5 + 1/1.5 = 2.17, got {}",
+            w.window
+        );
+        assert_eq!(w.limit(), 2);
     }
 
     /// Only the server's "too much" answers may shrink a window; our own busy

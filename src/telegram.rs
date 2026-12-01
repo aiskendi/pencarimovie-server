@@ -337,11 +337,102 @@ pub struct BotEntry {
     /// which is the shape Telegram documents.
     gates: Vec<Arc<tokio::sync::Semaphore>>,
     next: AtomicUsize,
+    /// One health record per `Client`, same order as `clients`.
+    ///
+    /// A connection that keeps dying must stop being handed parts: the DC
+    /// closing every request with `read 0 bytes` is not a fault of the part
+    /// ladder, and re-issuing it inside the same 150 ms backoff is what turns a
+    /// bad minute into a request storm against a server that is already
+    /// dropping us (measured 2026-11-30: 749 resets in 7 minutes, 154 DC
+    /// reconnects in ~400 log lines).
+    health: Mutex<Vec<SlotHealth>>,
+}
+
+/// Consecutive transport resets on ONE connection before it is parked.
+///
+/// Three, not one: a single reset is an ordinary blip and the part ladder
+/// already retries it in place. Three in a row is the same connection failing
+/// every time it is asked, which a fourth attempt will not fix.
+const SLOT_FAILS_TO_PARK: u32 = 3;
+
+/// First parking time, doubled per consecutive parking, capped at
+/// [`SLOT_COOL_MAX_MS`]. Long enough for the ladder to stop hammering, short
+/// enough that a recovered DC is back in service inside a body.
+const SLOT_COOL_BASE_MS: u64 = 5_000;
+const SLOT_COOL_MAX_MS: u64 = 20_000;
+
+/// Per-connection transport health. Pure arithmetic plus one timestamp, so the
+/// policy is testable without a socket and without a clock.
+#[derive(Default, Clone)]
+struct SlotHealth {
+    /// Consecutive transport resets since the last answer.
+    fails: u32,
+    /// Consecutive parkings, cleared by any answer. Doubles the next cooldown.
+    parks: u32,
+    cool_until: Option<std::time::Instant>,
+}
+
+impl SlotHealth {
+    fn available(&self, now: std::time::Instant) -> bool {
+        self.cool_until.map(|until| until <= now).unwrap_or(true)
+    }
+
+    /// One part landed: the connection is healthy again, so the ladder starts
+    /// from scratch.
+    fn record_ok(&mut self) {
+        self.fails = 0;
+        self.parks = 0;
+        self.cool_until = None;
+    }
+
+    /// One part failed on the wire. `true` when this parked the connection.
+    fn record_reset(&mut self, now: std::time::Instant) -> bool {
+        self.fails = self.fails.saturating_add(1);
+        if self.fails < SLOT_FAILS_TO_PARK {
+            return false;
+        }
+        self.parks = self.parks.saturating_add(1);
+        let shift = (self.parks - 1).min(3);
+        let ms = SLOT_COOL_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(SLOT_COOL_MAX_MS);
+        self.cool_until = Some(now + std::time::Duration::from_millis(ms));
+        self.fails = 0;
+        true
+    }
+}
+
+/// Which slot the round robin reaches next, given each slot's availability.
+///
+/// Pure so the "skip the parked one, but never return nothing" rule can be
+/// tested: with every slot parked the caller still gets a connection, because a
+/// pick that refuses to answer would deadlock a body that has no other lane.
+fn next_healthy(start: usize, available: &[bool]) -> usize {
+    let n = available.len();
+    if n == 0 {
+        return 0;
+    }
+    let start = start % n;
+    for step in 0..n {
+        let i = (start + step) % n;
+        if available[i] {
+            return i;
+        }
+    }
+    start
 }
 
 impl BotEntry {
     fn pick_index(&self) -> usize {
-        self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+        let now = std::time::Instant::now();
+        let available: Vec<bool> = match self.health.lock() {
+            Ok(h) => h.iter().map(|s| s.available(now)).collect(),
+            // A poisoned lock must not stop streaming: fall back to the plain
+            // round robin, which is the behaviour before parking existed.
+            Err(_) => return start,
+        };
+        next_healthy(start, &available)
     }
     pub fn pick(&self) -> Client {
         self.clients[self.pick_index()].clone()
@@ -350,8 +441,56 @@ impl BotEntry {
     /// taken in one call so a request cannot end up holding another
     /// connection's permit.
     pub fn pick_slot(&self) -> (Client, Arc<tokio::sync::Semaphore>) {
+        let (_, client, gate) = self.pick_slot_indexed();
+        (client, gate)
+    }
+    /// [`Self::pick_slot`] plus the slot index, so the caller can report the
+    /// outcome back and park a connection that keeps resetting.
+    pub fn pick_slot_indexed(&self) -> (usize, Client, Arc<tokio::sync::Semaphore>) {
         let i = self.pick_index();
-        (self.clients[i].clone(), self.gates[i].clone())
+        (i, self.clients[i].clone(), self.gates[i].clone())
+    }
+    /// A part fetched cleanly on `slot`.
+    pub fn note_part_ok(&self, slot: usize) {
+        if let Ok(mut h) = self.health.lock() {
+            if let Some(s) = h.get_mut(slot) {
+                s.record_ok();
+            }
+        }
+    }
+    /// A part failed on the wire on `slot`. Returns `true` when the connection
+    /// was parked, so the caller can say so once instead of per part.
+    pub fn note_transport_reset(&self, slot: usize) -> bool {
+        let mut h = match self.health.lock() {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let Some(s) = h.get_mut(slot) else {
+            return false;
+        };
+        let parked = s.record_reset(std::time::Instant::now());
+        if parked {
+            let cool_ms = s
+                .cool_until
+                .map(|u| {
+                    u.saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64
+                })
+                .unwrap_or(0);
+            let parks = s.parks;
+            drop(h);
+            log(
+                "part connection parked after repeated transport resets",
+                &serde_json::json!({
+                    "bot_id": self.identity.id,
+                    "slot": slot,
+                    "slots": self.clients.len(),
+                    "parks": parks,
+                    "cool_ms": cool_ms,
+                }),
+            );
+        }
+        parked
     }
     pub fn client_count(&self) -> usize {
         self.clients.len()
@@ -690,6 +829,9 @@ impl TelegramPool {
             .collect();
         let entry = Arc::new(BotEntry {
             identity: identity.clone(),
+            // One health record per connection: a parked slot is a WIRE, not an
+            // account, so the budget the others keep serving is unaffected.
+            health: Mutex::new(vec![SlotHealth::default(); clients.len()]),
             clients,
             gates,
             next: AtomicUsize::new(0),
@@ -1629,6 +1771,7 @@ impl BotEntry {
                 username: format!("{}_bot", bot_id),
                 first_name: format!("Bot {}", bot_id),
             },
+            health: Mutex::new(vec![SlotHealth::default(); clients.len()]),
             clients,
             gates,
             next: AtomicUsize::new(0),
@@ -1675,8 +1818,7 @@ mod tests {
         let _ = fs::remove_file(&file);
     }
 
-    /// A dropped sender-pool runner is a TRANSPORT fault.
-    ///
+    /// A dropped sender-pool runner is a TRANSPORT fault.    ///
     /// grammers reports the DC tearing the connection down while it retried a
     /// send with no TCP phrasing at all (`SenderPoolRunner was dropped during
     /// retry at send`), so `is_transport_reset()` used to classify it as a
@@ -1687,6 +1829,69 @@ mod tests {
         assert!(is_transport_reset(
             "request error: dropped: SenderPoolRunner was dropped during retry at send"
         ));
+    }
+
+    /// One reset is a blip, three in a row is a dead connection: the slot is
+    /// parked, and a single answer brings it straight back.
+    #[test]
+    fn a_slot_is_parked_only_after_three_consecutive_resets() {
+        let mut s = SlotHealth::default();
+        let now = std::time::Instant::now();
+        assert!(!s.record_reset(now), "one reset is an ordinary blip");
+        assert!(!s.record_reset(now), "two is still a retry");
+        assert!(s.available(now), "nothing is parked before the third");
+        assert!(s.record_reset(now), "the third parks it");
+        assert!(!s.available(now), "a parked slot is not offered");
+
+        // The answer only has to arrive once.
+        s.record_ok();
+        assert!(s.available(now));
+        assert!(!s.record_reset(now), "the streak starts over after an answer");
+    }
+
+    /// Repeated parking doubles the cooldown up to the cap, and an answer
+    /// forgets the whole ladder — otherwise one bad minute would leave the
+    /// connection parked for the rest of the body.
+    #[test]
+    fn parking_doubles_its_cooldown_until_the_cap_and_an_answer_clears_it() {
+        let now = std::time::Instant::now();
+        let park = |s: &mut SlotHealth| {
+            assert!(!s.record_reset(now));
+            assert!(!s.record_reset(now));
+            assert!(s.record_reset(now));
+            s.cool_until
+                .expect("a park sets a deadline")
+                .saturating_duration_since(now)
+                .as_millis() as u64
+        };
+        let mut s = SlotHealth::default();
+        assert_eq!(park(&mut s), SLOT_COOL_BASE_MS);
+        assert_eq!(park(&mut s), SLOT_COOL_BASE_MS * 2);
+        assert_eq!(park(&mut s), SLOT_COOL_BASE_MS * 4);
+        assert_eq!(park(&mut s), SLOT_COOL_MAX_MS, "the cap holds");
+        assert_eq!(park(&mut s), SLOT_COOL_MAX_MS, "and stays held");
+
+        s.record_ok();
+        assert_eq!(park(&mut s), SLOT_COOL_BASE_MS, "an answer resets the ladder");
+
+        // A deadline in the past is available again without any bookkeeping.
+        s.cool_until = Some(now - std::time::Duration::from_millis(1));
+        assert!(s.available(now));
+    }
+
+    /// The picker walks past a parked slot, and returns one anyway when every
+    /// slot is parked: refusing to answer would deadlock a body with no other
+    /// lane.
+    #[test]
+    fn the_picker_skips_parked_slots_but_never_returns_nothing() {
+        assert_eq!(next_healthy(0, &[true]), 0);
+        assert_eq!(next_healthy(0, &[true, true]), 0);
+        assert_eq!(next_healthy(0, &[false, true]), 1);
+        assert_eq!(next_healthy(1, &[true, false]), 0);
+        assert_eq!(next_healthy(3, &[true, false, true]), 0, "the walk wraps");
+        // Everything parked: the round-robin choice, never a panic.
+        assert_eq!(next_healthy(1, &[false, false, false]), 1);
+        assert_eq!(next_healthy(0, &[]), 0);
     }
 
     /// After the DC's own address has been tried on every port, the addresses

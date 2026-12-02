@@ -638,14 +638,17 @@ async fn http_json_h_status_inner(
     // code for 45 s (measured: `wp origin marked down - for_secs 45` logged four
     // times *during* the tap that armed it). Only a connect-level failure means
     // "down" — DNS, connect refused/reset, TLS. A read timeout is "slow" and leaves
-    // the gate alone. A `cache_only=1` probe is speculative by definition, so it
-    // never arms the gate either.
-    let probe_call = target.contains("cache_only=1");
+    // the gate alone.
+    //
+    // There used to be a `cache_only=1` exemption here, because that rung was a
+    // speculative lookup. The rung is gone: `cache_only` is identical to plain on the
+    // resolver, so the engine's one plain origin call IS a real resolve, and a connect
+    // failure from it must arm the gate like any other.
     if status != 0 {
         wp_note_status(status);
-    } else if !probe_call && err.as_deref().map(is_unreachable_error).unwrap_or(false) {
+    } else if err.as_deref().map(is_unreachable_error).unwrap_or(false) {
         wp_note_status(0);
-    } else if !probe_call {
+    } else {
         // At most one line a minute: the condition is continuous on a slow origin,
         // and forty copies of it crowd `debug.log` without adding information.
         // `compare_exchange` is what makes concurrent callers log once, not once each.

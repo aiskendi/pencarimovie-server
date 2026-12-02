@@ -577,6 +577,19 @@ const READ_REFRESH_TIMEOUT: Duration = Duration::from_millis(2000);
 // other code down with it for the length of that window.
 const FRESH_ORIGIN_SECS: u64 = 10;
 
+/// Ceiling for the ONE plain origin rung of a refused reference's refresh.
+///
+/// This is a real budget, not the 3 s ceiling the deleted `cache_only` rung used. That
+/// rung claimed it only had to read a stored row, but the mode it called is now plain,
+/// and plain MINTS INLINE on a cache miss in 0.3-3.8 s measured Ã¢â‚¬â€ so 3 s routinely cut
+/// the mint off mid-flight and the caller retried a request the origin was already
+/// answering. 10 s is deliberate headroom over the slow end of that measurement and
+/// still leaves the rest of [`RESOLVE_BUDGET`] for the `fresh=1` rung behind it.
+///
+/// A timeout here is not a miss: it is a transport failure, which
+/// [`crate::httpc`] turns into the origin-down gate rather than a per-code verdict.
+const PLAIN_ORIGIN_SECS: u64 = 10;
+
 /// One way to get a live reference for a refused one, in the order they are tried.
 ///
 /// Kept as data, not as control flow, so the ORDER Ã¢â‚¬â€ which is the whole change Ã¢â‚¬â€ is
@@ -602,14 +615,23 @@ enum Refresh {
     /// NOT read directly: this rung SENDs it once and answers with the reply's id.
     /// (The `force=1&nocache=1` answer is the one that is used as-is.)
     OriginFresh,
-    /// The origin's PLAIN resolve Ã¢â‚¬â€ no `fresh=1`. This is the cheap rung, and it is
-    /// first for a reason: the origin answers it from the id the destination bot's own
-    /// webhook published (`tgfile_mint_{bot}_{code}`), which is a round trip of ~50 ms
-    /// warm. Measured 2026-11-29: without this rung a WARM code whose held reference had
-    /// decayed paid the full cold path, 15.7 s for `Jius3X` and 18.5 s then busy for
-    /// `0B0bs3`, while the ids were already sitting in Redis and the origin was never
-    /// asked for them.
-    OriginCached,
+    /// The origin's PLAIN resolve: `/resolve-file` with NO flags at all.
+    ///
+    /// This is the ONE origin rung the ladder spends on the cache-or-cold question,
+    /// because the resolver stopped distinguishing the two: `cache_only=1` used to be
+    /// a separate "lookup only, decline at once" mode, and the origin removed it — it
+    /// is now byte-for-byte plain. Keeping it as its own rung therefore cost a full
+    /// round trip and a 3 s ceiling that cut a cold inline mint (0.3-3.8 s measured)
+    /// off mid-flight, which surfaced to the client as `ORIGIN_BUSY` and 499s.
+    ///
+    /// Plain does the whole job in one request: it answers a WARM code from the row
+    /// the destination bot's own webhook published (`tgfile_mint_{bot}_{code}`,
+    /// ~50 ms), and a COLD one by minting inline (0.3-3.8 s). That is why "the cache
+    /// rung" and "the cold rung" are the same request now.
+    ///
+    /// The answer is used AS-IS, like `force=1&nocache=1`: the id belongs to this bot,
+    /// so no `sendMedia` is needed to make it addressable.
+    OriginPlain,
 }
 
 /// The rungs, in order, for one refused reference.
@@ -619,8 +641,11 @@ enum Refresh {
 ///    It declines (and the ladder continues) for a code this client never sent;
 /// 2. the id THIS process minted for the pair (<= 300 s, so live) Ã¢â‚¬â€ a send it can
 ///    always address, ~100-390 ms;
-/// 3. the origin's PLAIN resolve Ã¢â‚¬â€ the id the destination's webhook already
-///    published, ~50 ms warm;
+/// 3. the origin's PLAIN resolve Ã¢â‚¬â€ ONE request that covers both the cache answer
+///    (~50 ms for the id the destination's webhook already published) and a cold
+///    inline mint (0.3-3.8 s). No flag is sent: `cache_only=1` no longer exists as a
+///    distinct mode, so a lookup-only rung would just be this call with a shorter
+///    ceiling;
 /// 4. the origin's `fresh=1` mint (CHANGE 2) Ã¢â‚¬â€ an id minted FOR this bot by
 ///    construction, which is what the caller-id re-send could not produce:
 ///    `sendMedia` only accepts an id the sending bot owns, and Telegram answers
@@ -659,11 +684,11 @@ fn refresh_rungs(
         out.push(Refresh::Local(id.clone(), "minted_id"));
     }
     if origin_up {
-        // The CHEAP origin rung first: a plain resolve is answered from the id the
-        // destination's webhook already published (~50 ms warm), while `fresh=1` is the
-        // cold path and costs seconds. A warm code that only needs its reference
-        // refreshed must never pay for a cold mint.
-        out.push(Refresh::OriginCached);
+        // ONE plain rung, then the regenerate rung. The plain call is the cheap half
+        // for a WARM code (~50 ms) and also the cold half (it mints inline), so it no
+        // longer needs a `cache_only` twin in front of it; only a code whose stored
+        // row is the reference Telegram just refused needs `fresh=1` to be re-minted.
+        out.push(Refresh::OriginPlain);
         out.push(Refresh::OriginFresh);
     }
     if let Some(id) = held {
@@ -714,6 +739,70 @@ fn fresh_body(res: Value, held: Option<&str>) -> Result<Value, &'static str> {
     Ok(out)
 }
 
+/// The origin's PLAIN resolve Ã¢â‚¬â€ the ONE origin rung of the refresh ladder.
+///
+/// NO flag is sent, and that is the point. The resolver no longer has a distinct
+/// "lookup only, decline at once" mode: `cache_only=1` is identical to plain (the
+/// operator removed the separate path), so this single request has to serve BOTH roles
+/// the ladder used to split between two rungs. It answers a WARM code from whatever the
+/// origin already holds for `(bot, code)` Ã¢â‚¬â€ normally the id the destination's own
+/// webhook published, a ~50 ms round trip Ã¢â‚¬â€ and a COLD one by minting inline
+/// (0.3-3.8 s measured). Asking twice is what the old `cache_only` step did, and its 3 s
+/// ceiling cut that inline mint off mid-flight, so the client aborted and retried and
+/// saw `ORIGIN_BUSY`/499 for a code the origin was about to answer.
+///
+/// The answer is used AS-IS (like `force=1&nocache=1`), because the id belongs to this
+/// bot Ã¢â‚¬â€ no sendMedia is needed to make it addressable.
+///
+/// A refused reference on a WARM code used to fall straight into the cold path;
+/// measured 2026-11-29: `Jius3X` 15.7 s and `0B0bs3` 18.5 s then busy, while
+/// `tgfile_mint_*` for both was already populated.
+async fn origin_plain(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
+    let url = format!("{}/resolve-file", wp_api_base());
+    let params = vec![
+        ("short_code".to_string(), short_code.to_string()),
+        ("bot_id".to_string(), bot_id.to_string()),
+    ];
+    let (res, status) = http_json_h_status_body(&url, &params, "GET", PLAIN_ORIGIN_SECS, &[]).await;
+
+    let id = plain_id(&res, held)?;
+
+    log(
+        "origin answered the plain resolve - using its id as-is",
+        &serde_json::json!({
+            "short_code": short_code,
+            "bot_id": bot_id,
+            "file_id_len": id.len(),
+            "status": status,
+        }),
+    );
+    save_resolve_cache(short_code, bot_id, &res);
+    Some(res)
+}
+
+/// The id a plain resolve may hand back, or `None` when the answer cannot refresh.
+///
+/// Split out of [`origin_plain`] so the ONE rule that must never regress is pinned by a
+/// test that touches no network: **the caller's own refused id is not a refresh.**
+/// Accepting it would hand back the reference Telegram just refused AND skip every rung
+/// behind it that could still produce a live one.
+fn plain_id(res: &Value, held: Option<&str>) -> Option<String> {
+    let id = ["file_id_mt", "file_id_tmp", "file_id"]
+        .iter()
+        .map(|k| jstr(res, k))
+        .find(|s| !s.is_empty())?;
+    // The caller's own refused id is not a refresh. This guard is the reason the rung
+    // exists at all, so it survives the collapse from `cache_only` to plain.
+    let held = held.map(str::trim).filter(|s| !s.is_empty());
+    if held == Some(id.as_str()) {
+        return None;
+    }
+    if jstr(res, "ok") != "1" && res.get("file_id").is_none() {
+        return None;
+    }
+    Some(id)
+}
+
 /// The origin's `fresh=1` mint for this `(file, bot)` (CHANGE 2).
 ///
 /// `fresh=1` skips the origin's step-3 row lookup and runs step 4 unconditionally:
@@ -724,60 +813,6 @@ fn fresh_body(res: Value, held: Option<&str>) -> Result<Value, &'static str> {
 /// The id is reported back to the origin: whether the origin's fresh branch writes
 /// `tg_file_id` itself is not documented, and a duplicate upsert is cheap while a
 /// cold next resolve is not.
-/// The origin's PLAIN resolve: no `fresh=1`, so it is served from whatever the origin
-/// already holds for `(bot, code)` Ã¢â‚¬â€ normally the id the destination's own webhook
-/// published, which is a warm round trip of ~50 ms.
-///
-/// This exists because a refused reference on a WARM code used to fall straight into the
-/// cold path. Measured 2026-11-29: `Jius3X` 15.7 s and `0B0bs3` 18.5 s then busy, while
-/// `tgfile_mint_*` for both was already populated. The plain answer is used AS-IS (like
-/// `force=1&nocache=1`), because the id belongs to this bot Ã¢â‚¬â€ no sendMedia is needed to
-/// make it addressable. The timeout is deliberately short: a warm hit is ~50 ms, and a
-/// cold miss must fall through to `OriginFresh` rather than spend the budget here.
-async fn origin_cached(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
-    const CACHED_ORIGIN_SECS: u64 = 3;
-    let url = format!("{}/resolve-file", wp_api_base());
-    let params = vec![
-        ("short_code".to_string(), short_code.to_string()),
-        ("bot_id".to_string(), bot_id.to_string()),
-        // LOOKUP ONLY. Without this the origin runs a full relay when the bridge misses,
-        // which takes longer than this rung's 3s ceiling: the client then aborts its own
-        // request (a 499), retries across fallback hosts, and the first byte lands at
-        // 17.8s. Measured on `k6r8ck`, 2026-11-29. With cache_only the origin answers from
-        // the id a hop already produced, or declines at once so the cold rung runs with a
-        // real budget.
-        ("cache_only".to_string(), "1".to_string()),
-    ];
-    let (res, status) =
-        http_json_h_status_body(&url, &params, "GET", CACHED_ORIGIN_SECS, &[]).await;
-
-    let id = ["file_id_mt", "file_id_tmp", "file_id"]
-        .iter()
-        .map(|k| jstr(&res, k))
-        .find(|s| !s.is_empty())?;
-
-    // The caller's own refused id is not a refresh: accepting it would hand back the
-    // dead reference and skip the rungs that can still work.
-    let held = held.map(str::trim).filter(|s| !s.is_empty());
-    if held == Some(id.as_str()) {
-        return None;
-    }
-    if jstr(&res, "ok") != "1" && !res.get("file_id").is_some() {
-        return None;
-    }
-
-    log(
-        "origin served the cached id - no cold resolve needed",
-        &serde_json::json!({
-            "short_code": short_code,
-            "bot_id": bot_id,
-            "status": status,
-        }),
-    );
-    save_resolve_cache(short_code, bot_id, &res);
-    Some(res)
-}
-
 async fn origin_fresh(short_code: &str, bot_id: &str, held: Option<&str>) -> Option<Value> {
     let url = format!("{}/resolve-file", wp_api_base());
     let params = vec![
@@ -973,8 +1008,8 @@ async fn refresh_before_origin(
                     return Some(id_body(short_code, bot, &new_id));
                 }
             }
-            Refresh::OriginCached => {
-                if let Some(body) = origin_cached(short_code, bot, held).await {
+            Refresh::OriginPlain => {
+                if let Some(body) = origin_plain(short_code, bot, held).await {
                     // Used AS-IS: the id belongs to this bot, so it is readable without
                     // spending a sendMedia.
                     return Some(body);
@@ -1047,9 +1082,11 @@ async fn resolve_shortcode_status_inner(
     // reaches after Telegram said the reference is dead or stale. It used to go
     // straight to the origin's own forced re-mint Ã¢â‚¬â€ the slowest, rate-limited way to
     // get a fresh `file_reference` Ã¢â‚¬â€ while `mint_adopt` deliberately skipped the mint
-    // on this branch. [`refresh_before_origin`] runs first now: this process's own
-    // live mint, then the origin's `fresh=1` mint (an id minted FOR this bot, the one
-    // thing the local re-send could not produce Ã¢â‚¬â€ `MEDIA_EMPTY`), then the id the
+    // on this branch. [`refresh_before_origin`] runs first now, and it is a ladder in
+    // its own right: a READ of the message this client already sent, this process's own
+    // live mint, the origin's ONE plain resolve (a warm row or an inline cold mint, no
+    // flag), the origin's `fresh=1` mint (an id minted FOR this bot, the one thing the
+    // local re-send could not produce Ã¢â‚¬â€ `MEDIA_EMPTY`), and finally the id the
     // caller holds; only when all of them decline is the forced ladder paid.
     //
     // It sits BEFORE the origin-down gate on purpose: rungs 1 and 3 need Telegram,
@@ -1181,28 +1218,61 @@ async fn resolve_shortcode_status_inner(
         return (res, status);
     }
 
-    // Telegram background relay was just triggered: poll 3x (1.2s, 1.5s, 1.5s).
+    // Telegram background relay was just triggered: retry, WAITING WHAT THE ORIGIN ASKED.
     //
-    // The rungs ask for `fresh=1` (mint now) instead of `force=1&nocache=1`
-    // (refresh the stored reference). Measured on production origin traffic
-    // 2026-11-25 (400 samples each): fresh p50 0.139 s with 75 % 200s, force p50
-    // 0.485 s with 40 % 200s. A retry exists to OBTAIN an id, and the mint is the
-    // cheap way to get one; the forced refresh was the expensive way and it failed
-    // twice as often.
+    // The rungs ask for `fresh=1` (mint now) instead of `force=1&nocache=1` (refresh the
+    // stored reference). Measured on production origin traffic 2026-11-25 (400 samples
+    // each): fresh p50 0.139 s with 75 % 200s, force p50 0.485 s with 40 % 200s. A retry
+    // exists to OBTAIN an id, and the mint is the cheap way to get one.
     //
-    // 2026-11-25: the delays were [1200, 1500, 1500] = 4.2 s of sleeping. `fresh=1`
-    // is SYNCHRONOUS Ã¢â‚¬â€ the origin performs the handover and returns the id in the
-    // same call (measured 0.139 s p50, 2.96 s worst on a cold code) Ã¢â‚¬â€ so waiting
-    // 1.2 s before asking again costs more than the answer takes. Short, rising
-    // delays keep the retry cheap without hammering: total 1.7 s instead of 4.2 s.
+    // THE SPACING CHANGED ON 2026-12-02, because the origin did. The delays used to be a
+    // fixed [300, 500, 900] ms, which was right when `fresh=1` was not budget-gated: the
+    // mint answered in ~0.14 s p50, so a short wait was all it needed. The mint budget is
+    // GLOBAL now (`RR_MINT_PER_MIN`), so a shed answer quotes `retry_after` (usually 5 s)
+    // and a 300 ms retry lands inside the same closed minute — three calls spent against
+    // an origin that is already refusing, for nothing.
+    //
+    // So the wait is the origin's own quote. A retry after it is worth doing because the
+    // origin heals between attempts (a holder whose reference aged out is re-enqueued,
+    // thin files are seeded into extra bots); retrying sooner than it asked is not.
+    //
+    // Still BOUNDED, in three ways, and never a "keep trying" loop: a fixed attempt
+    // count, a cap on each wait, and a stop when the next wait plus its call would not
+    // fit [`RESOLVE_BUDGET`]. When it gives up it returns the origin's last body, so the
+    // caller answers 503 with the quoted `retry_after` — the honest answer while the
+    // budget is closed.
+    const RETRY_ATTEMPTS: usize = 3;
+    const RETRY_WAIT_DEFAULT_SECS: u64 = 3;
+    const RETRY_WAIT_CAP_SECS: u64 = 6;
+    const RETRY_CALL_SECS: u64 = 6;
     let mut retry = params.clone();
     retry.retain(|(k, _)| k != "force" && k != "nocache");
     if !retry.iter().any(|(k, _)| k == "fresh") {
         retry.push(("fresh".to_string(), "1".to_string()));
     }
-    for delay in [300u64, 500, 900] {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        let (r, s) = http_json_h_status_body(&url, &retry, "GET", 6, &[]).await;
+    let started = std::time::Instant::now();
+    for _ in 0..RETRY_ATTEMPTS {
+        let quoted = origin_retry_after(&res.to_string()).unwrap_or(0).max(0) as u64;
+        let wait = if quoted > 0 {
+            quoted.min(RETRY_WAIT_CAP_SECS)
+        } else {
+            RETRY_WAIT_DEFAULT_SECS
+        };
+        if started.elapsed().as_secs() + wait + RETRY_CALL_SECS > RESOLVE_BUDGET.as_secs() {
+            log(
+                "resolve retries stopped - the next wait would not fit the budget",
+                &serde_json::json!({
+                    "short_code": short_code,
+                    "bot_id": bot,
+                    "wait_s": wait,
+                    "spent_s": started.elapsed().as_secs(),
+                    "budget_s": RESOLVE_BUDGET.as_secs(),
+                }),
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let (r, s) = http_json_h_status_body(&url, &retry, "GET", RETRY_CALL_SECS, &[]).await;
         res = r;
         status = s;
         if has_id(&res) {
@@ -1681,11 +1751,17 @@ fn park_flooded_bot(bot_id: &str, msg: &str) -> i64 {
 
 fn note_resolve_rate_limit(msg: &str, bot_id: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    // NOTE: "server busy" is deliberately NOT here. It is the origin QUEUEING
+    // work, not Telegram refusing us: the log line in the caller says "going
+    // straight to the fresh ladder (no sleep)", and treating it as a flood both
+    // parked a healthy bot and returned before that ladder ever ran — so a cold
+    // code answered 503 from /stream while `fresh=1` on the same code answered
+    // 200 immediately. Measured 2026-12-02: plain 503 in 280 ms, fresh 200 in
+    // 3.3 s on the same (code, bot).
     let hit = lower.contains("rate limit")
         || lower.contains("flood")
         || lower.contains("too many requests")
-        || lower.contains("retry after")
-        || lower.contains("server busy");
+        || lower.contains("retry after");
     if hit {
         // The GLOBAL pause stays short on purpose: it throttles prefetchers, and a
         // long one would stop the bots that are healthy too. The per-bot wait is
@@ -2228,25 +2304,37 @@ mod tests {
     /// `MEDIA_EMPTY` for. The order IS the change, so it is pinned with no network.
     #[test]
     fn a_refused_reference_tries_the_fresh_mint_before_the_callers_id() {
-        // Nothing local: the origin's cheap resolve comes first, because for a WARM code
+        // Nothing local: the origin's plain resolve comes first, because for a WARM code
         // it is answered from the id the destination's webhook already published (~50 ms)
-        // and only a genuinely cold code should pay for `fresh=1`. Measured 2026-11-29:
-        // Jius3X 15.7 s and 0B0bs3 18.5 s-then-busy with the ids already in Redis.
+        // and a genuinely cold code gets its inline mint from the SAME call. Only a code
+        // whose stored row is the refused reference pays for `fresh=1`. Measured
+        // 2026-11-29: Jius3X 15.7 s and 0B0bs3 18.5 s-then-busy with the ids already in
+        // Redis. There is exactly ONE plain rung: `cache_only=1` was removed from the
+        // resolver, so a lookup-only twin in front of it would be this same request with
+        // a shorter ceiling.
         assert_eq!(
             refresh_rungs("rungA", "botA", None, true),
-            vec![Refresh::OriginCached, Refresh::OriginFresh]
+            vec![Refresh::OriginPlain, Refresh::OriginFresh]
+        );
+        assert_eq!(
+            refresh_rungs("rungA", "botA", None, true)
+                .iter()
+                .filter(|r| matches!(r, Refresh::OriginPlain))
+                .count(),
+            1,
+            "the cache rung and the cold rung are the same request - one plain rung only"
         );
         assert!(
             refresh_rungs("rungA", "botA", None, false).is_empty(),
             "an origin that is down leaves nothing local to try"
         );
         // The caller's id alone: the READ first (it can renew the reference without
-        // sending anything), then cached, then fresh, then that id as the fallback.
+        // sending anything), then plain, then fresh, then that id as the fallback.
         assert_eq!(
             refresh_rungs("rungA", "botA", Some("caller-held"), true),
             vec![
                 Refresh::Read("caller-held".into()),
-                Refresh::OriginCached,
+                Refresh::OriginPlain,
                 Refresh::OriginFresh,
                 Refresh::Local("caller-held".into(), "caller_id")
             ]
@@ -2254,7 +2342,7 @@ mod tests {
         // A blank held id is nothing to re-send.
         assert_eq!(
             refresh_rungs("rungA", "botA", Some("   "), true),
-            vec![Refresh::OriginCached, Refresh::OriginFresh]
+            vec![Refresh::OriginPlain, Refresh::OriginFresh]
         );
     }
 
@@ -2269,7 +2357,7 @@ mod tests {
             vec![
                 Refresh::Read("minted-live".into()),
                 Refresh::Local("minted-live".into(), "minted_id"),
-                Refresh::OriginCached,
+                Refresh::OriginPlain,
                 Refresh::OriginFresh
             ],
             "the same id must not be sent twice"
@@ -2279,7 +2367,7 @@ mod tests {
             vec![
                 Refresh::Read("caller-held".into()),
                 Refresh::Local("minted-live".into(), "minted_id"),
-                Refresh::OriginCached,
+                Refresh::OriginPlain,
                 Refresh::OriginFresh,
                 Refresh::Local("caller-held".into(), "caller_id")
             ]
@@ -2329,6 +2417,26 @@ mod tests {
         // Step 4 answers `file_id_tmp` with `file_id_mt: null`, so tmp must be read.
         let tmp = serde_json::json!({"ok": 1, "file_id_mt": null, "file_id_tmp": "fresh-tmp"});
         assert_eq!(fresh_id(&tmp, None).as_deref(), Ok("fresh-tmp"));
+    }
+
+    /// THE guard the plain rung exists for: a caller's own refused id must never be
+    /// accepted back as a refresh, or the ladder hands the dead reference straight back
+    /// to the byte path and skips every rung that could have produced a live one.
+    #[test]
+    fn a_held_id_is_never_accepted_back_as_a_plain_refresh() {
+        let row = serde_json::json!({"ok": 1, "file_id_mt": "held-dead", "file_id": "held-dead"});
+        assert_eq!(plain_id(&row, Some("held-dead")), None, "same id is not a refresh");
+        assert_eq!(plain_id(&row, Some("  held-dead  ")), None, "trimmed, still the same id");
+        assert_eq!(plain_id(&row, None).as_deref(), Some("held-dead"));
+        // A different id IS the refresh, and so is no held id at all.
+        assert_eq!(plain_id(&row, Some("other")).as_deref(), Some("held-dead"));
+        assert_eq!(plain_id(&row, Some("   ")).as_deref(), Some("held-dead"));
+        // No id at all: nothing to refresh with.
+        assert_eq!(plain_id(&serde_json::json!({"ok": 0}), Some("held")), None);
+        // The "usable answer" rule is carried over from the rung this replaced,
+        // unchanged: a tmp-only row without a `file_id` is not enough to refresh from.
+        let tmp = serde_json::json!({"ok": 1, "file_id_mt": null, "file_id_tmp": "tmp-only"});
+        assert_eq!(plain_id(&tmp, None), None);
     }
 
     /// `fresh=1` can answer with a MESSAGE instead of an id. That answer is neither a

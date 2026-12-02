@@ -280,7 +280,10 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
             ("short_code".to_string(), q("short_code")),
             ("bot_id".to_string(), q("bot_id")),
         ];
-        for k in ["fresh", "cache_only", "force", "nocache"] {
+        // `cache_only` is deliberately absent: the resolver removed that mode and it is
+        // identical to plain now, so forwarding it could only answer what the no-flag
+        // default already answers.
+        for k in ["fresh", "force", "nocache"] {
             if q(k) == "1" {
                 params.push((k.to_string(), "1".to_string()));
             }

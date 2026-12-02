@@ -824,6 +824,22 @@ pub async fn read_target(
     })
 }
 
+/// The seconds Telegram quoted when a PEER RESOLUTION was refused by a
+/// `FLOOD_WAIT` (`None` = not a flood, keep walking destinations).
+///
+/// This is the one peer error that cannot be retried somewhere else: a 420 on
+/// `contacts.resolveUsername` is the calling ACCOUNT's flood, so the next name
+/// gets the same answer about a second later, with its own quote. `Some(0)` is a
+/// flood Telegram did not put a number on — still a stop, just no wait to honour.
+fn peer_flood_seconds(msg: &str) -> Option<i64> {
+    let secs = crate::session::flood_seconds_in(msg);
+    if secs > 0 || msg.to_ascii_lowercase().contains("flood_wait") {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
 /// Re-send `source_file_id` to one relay account and return the NEW Bot API id.
 ///
 /// The id comes from the SEND RESULT, never from a second resolve: the reply's
@@ -897,6 +913,25 @@ pub async fn mint(bot_id: &str, source_file_id: &str) -> Result<Minted, MintErro
                 // session has no `access_hash` for it (a bot cannot enumerate
                 // dialogs to find one).
                 tried.push_str(&format!("{name}: {}; ", e.message));
+                // STOP AT THE FIRST `FLOOD_WAIT` (2026-12-03).
+                //
+                // A 420 on `contacts.resolveUsername` belongs to the ACCOUNT, not
+                // to this destination: every remaining name answers the same quote
+                // about a second later. MEASURED from the live log: one mint
+                // collected `value: 35859` and `value: 35858` from three names, so
+                // the loop paid the mint budget to learn one fact three times, and
+                // the caller's `local refresh failed - falling back` detail read as
+                // if three bots were broken instead of one account being floated.
+                // Park this bot for the wait it named and hand the caller the first
+                // refusal: its next rung is a DIFFERENT bot, which is the only
+                // thing that can change the answer.
+                if let Some(wait) = peer_flood_seconds(&e.message) {
+                    suppress_for(bot_id, crate::storage::now() + wait.max(5) as i64);
+                    return Err(MintError::new(
+                        "flood_wait",
+                        format!("relay destination flood-waited: {}", tried),
+                    ));
+                }
                 continue;
             }
         };
@@ -1477,5 +1512,26 @@ mod tests {
         let body = serde_json::json!({"file_id_mt": "ORIGIN", "file_id": "ORIGIN", "title": "t", "file_size": 1});
         let out = adopt("codeZ", "botZ", body.clone()).await;
         assert_eq!(out, body);
+    }
+
+    /// THE FIRST FLOOD IS THE WHOLE ANSWER (2026-12-03).
+    ///
+    /// The live log showed one mint collecting `value: 35859` and `value: 35858`
+    /// from three destinations in a row: a `FLOOD_WAIT` on `contacts.resolveUsername`
+    /// belongs to the calling account, so walking to the next name pays the same
+    /// round-trip to learn the same fact. Any 420 must therefore be recognised from
+    /// the text alone, before the destination is even tried.
+    #[test]
+    fn a_peer_flood_wait_is_recognised_from_the_rpc_text() {
+        let live = "resolve_peer @SomeBot: request error: rpc error 420: FLOOD_WAIT caused by contacts.resolveUsername (value: 35859)";
+        assert_eq!(peer_flood_seconds(live), Some(35859));
+        // A flood Telegram did not put a number on is still a stop.
+        assert_eq!(peer_flood_seconds("FLOOD_WAIT caused by contacts.resolveUsername"), Some(0));
+        // The parser's last resort is the first number after the marker, so the
+        // bare code shape parks for its own value rather than not at all.
+        assert_eq!(peer_flood_seconds("FLOOD_WAIT (420)"), Some(420));
+        // Everything else keeps the destination walk intact.
+        assert_eq!(peer_flood_seconds("resolve_peer @SomeBot: PEER_ID_INVALID"), None);
+        assert_eq!(peer_flood_seconds("resolve_peer @SomeBot: request error: rpc error 400: CHANNEL_PRIVATE"), None);
     }
 }

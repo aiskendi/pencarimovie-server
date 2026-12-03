@@ -1401,6 +1401,28 @@ mod tests {
         assert_eq!(GUEST_BOTS_PER_INSTANCE, 1);
     }
 
+    /// Eight parts of one body can carry the same `dest_dead` verdict, and only
+    /// the first may lease a bot: a second lease is how one deactivated bot turns
+    /// into a Telegram `FLOOD_WAIT`. The claim is per BOT id, and its guard
+    /// releases it even when the re-enrol fails.
+    #[test]
+    fn only_one_heal_can_claim_a_deactivated_bot_at_a_time() {
+        let bot = "heal-claim-test-a";
+        let first = claim_lane_heal(bot).expect("the first verdict claims the heal");
+        assert!(
+            claim_lane_heal(bot).is_none(),
+            "a second verdict for the same bot must not lease another one"
+        );
+        let other = claim_lane_heal("heal-claim-test-b")
+            .expect("a different bot is a different heal, even mid-flight");
+        drop(first);
+        assert!(
+            claim_lane_heal(bot).is_some(),
+            "the claim is released with its guard"
+        );
+        drop(other);
+    }
+
     /// A 500 is Telegram's internal error, not a verdict on the bot. Reporting it
     /// as a failed lease quarantines a HEALTHY bot for 24 h at the origin, which
     /// is how one broken method emptied the pool on 2026-11-24.
@@ -2255,6 +2277,163 @@ pub async fn provision_lane(
         bot_id: id,
         ..res
     })
+}
+
+/* ── auto-heal: the origin deactivated a lane's bot ──────────────────────── */
+
+/// One in-flight heal per BOT id.
+///
+/// Eight parts of one body can carry the same `dest_dead` verdict, and every one
+/// of them reaches [`heal_lane_after_dead_bot`]. Without this claim the first
+/// verdict would lease a bot and the other seven would lease seven more — the
+/// exact provisioning storm that arms a Telegram `FLOOD_WAIT`. Keyed by bot id
+/// (not api_id) so a lane that loses a SECOND bot while the first heal is still
+/// running is still healed.
+fn lane_heals_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Holds one heal's claim. `Drop` releases it, including on a panic, so a failed
+/// re-enrol can never wedge the bot id against every future attempt.
+struct LaneHealClaim(String);
+
+impl Drop for LaneHealClaim {
+    fn drop(&mut self) {
+        if let Ok(mut set) = lane_heals_in_flight().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn claim_lane_heal(bot_id: &str) -> Option<LaneHealClaim> {
+    let mut set = lane_heals_in_flight().lock().ok()?;
+    if !set.insert(bot_id.to_string()) {
+        return None;
+    }
+    Some(LaneHealClaim(bot_id.to_string()))
+}
+
+/// AUTO-HEAL: an api_id lane is bound to a bot the origin just deactivated.
+///
+/// A lane's bot lives in `api_ids.json` (`bot_id`) and deliberately NOT in
+/// `bot_pool.json`, so [`mark_bot_dead()`] alone left the lane PINNED to an id
+/// whose session had just been deleted: `Lane::usable()` answered no, the lane was
+/// dropped from every body, and nothing re-leased it until the process restarted.
+/// The origin's own instruction is `"action":"reenroll"`, so the binding is reset
+/// and the lane is re-enrolled here.
+///
+/// Detached on purpose: a re-enrol is an origin lease plus a Telegram login, and
+/// this verdict arrives on a resolve the caller is waiting on.
+///
+/// Returns `true` when the bot belongs to a lane and the heal was scheduled (or
+/// already running), `false` for anything else — a pool bot needs no help here,
+/// because `mark_bot_dead()` removed its row and `auto_provision_guest()` leases a
+/// replacement on the next request.
+pub fn heal_lane_after_dead_bot(bot_id: &str, reason: &str) -> bool {
+    // Owned: the heal is spawned, so nothing here may borrow the caller's string.
+    let id = bot_id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    let Some(reg) = crate::lanes::registry() else {
+        return false;
+    };
+    let Some(lane) = reg.lane_for_bot(&id) else {
+        return false;
+    };
+    // A heal that already installed a replacement must not be undone by a verdict
+    // that names the bot it replaced.
+    if lane.bot_id() != id {
+        return false;
+    }
+    let Some(claim) = claim_lane_heal(&id) else {
+        return true;
+    };
+    let is_default = std::sync::Arc::ptr_eq(&lane, &reg.default_lane());
+    // Stop routing parts to it NOW, not when the lease lands: an empty lane is
+    // already excluded by `has_bot()`. `cool_for(0)` is how the dashboard gets the
+    // reason without also keeping the lane idle after it is healed.
+    lane.set_bot_id("");
+    lane.stats.cool_for(0, reason);
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        log(
+            "lane auto-heal skipped: no async runtime",
+            &serde_json::json!({"api_id": lane.api_id, "bot_id": id}),
+        );
+        return false;
+    };
+    log(
+        "lane bot retired by the origin - re-enrolling on its api_id",
+        &serde_json::json!({
+            "api_id": lane.api_id,
+            "bot_id": id,
+            "reason": reason,
+            "via": if is_default { "auto_provision_guest" } else { "provision_lane" },
+        }),
+    );
+    handle.spawn(async move {
+        let _claim = claim;
+        // Drop the dead session too: `mark_bot_dead()` already removed a pool row's
+        // directory, but a lane id was never on that path, and a leftover session
+        // file would keep `has_session_file()` (and the continuous-session seed)
+        // treating the corpse as usable.
+        lane.pool.evict(&id).await;
+        clear_session_directory(&crate::telegram::session_dir(&id));
+        // A LANE leases its own bot. The INSTALL's own lane must go through
+        // `auto_provision_guest()`, which prefers the operator's pool and refuses
+        // to lease a guest bot beside one that can still serve — a lane lease
+        // deliberately skips that guard, so using it here would add a guest bot
+        // next to a healthy pool.
+        let result = if is_default {
+            auto_provision_guest(&lane.pool)
+                .await
+                .map_err(|e| e.error.unwrap_or_else(|| "auto provision failed".to_string()))
+        } else {
+            provision_lane(&lane).await
+        };
+        match result {
+            Ok(res) => {
+                // `provision_lane()` binds the lane itself; `auto_provision_guest()`
+                // does not, so the rebind happens here for both.
+                let new_id = res.bot_id.trim().to_string();
+                if !new_id.is_empty() {
+                    lane.set_bot_id(&new_id);
+                    crate::lanes::set_lane_bot_identity(
+                        lane.api_id,
+                        &new_id,
+                        &res.bot_username,
+                        &res.bot_name,
+                    );
+                    if let Some(reg) = crate::lanes::registry() {
+                        reg.register_bot(&new_id, &lane);
+                    }
+                }
+                crate::log::stderr_log(
+                    "lane auto-healed after the origin deactivated its bot",
+                    Some(&serde_json::json!({
+                        "api_id": lane.api_id,
+                        "old_bot_id": id,
+                        "bot_id": new_id,
+                        "username": res.bot_username,
+                    })),
+                );
+            }
+            // No retry loop on purpose: each attempt is a lease plus a login, and
+            // a failed one is usually a flood or an empty origin pool. The next
+            // verdict, the next `/api/download`, or the next boot retries it.
+            Err(e) => crate::log::stderr_log(
+                "lane auto-heal could not re-enrol a bot",
+                Some(&serde_json::json!({
+                    "api_id": lane.api_id,
+                    "dead_bot_id": id,
+                    "error": e,
+                })),
+            ),
+        }
+    });
+    true
 }
 
 /// How many guest logins ONE call may attempt.

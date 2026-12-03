@@ -909,23 +909,24 @@ impl LaneRegistry {
     /// reached with only a bot id, and booting that bot on the DEFAULT api_id
     /// after it signed in on another one is a second login for the same session
     /// (and the wrong app).
-    pub fn pool_for_bot(&self, bot_id: &str) -> Option<Arc<TelegramPool>> {
+    ///
+    /// The auto-heal needs the LANE rather than its pool: a lane is what carries
+    /// the bot binding that has to be reset when the origin deactivates that bot.
+    pub fn lane_for_bot(&self, bot_id: &str) -> Option<Arc<Lane>> {
         let id = bot_id.trim();
         if id.is_empty() {
             return None;
         }
         if let Some(lane) = self.by_bot.lock().ok().and_then(|m| m.get(id).cloned()) {
-            return Some(lane.pool.clone());
+            return Some(lane);
         }
-        // The lane may know the bot by its real identity while the caller holds
-        // the token-derived id (or the reverse): match on either.
-        for lane in self.lanes() {
-            let known = lane.bot_id();
-            if known == id {
-                return Some(lane.pool.clone());
-            }
-        }
-        None
+        // The lane may know the bot by its real identity while the caller holds the
+        // token-derived id (or the reverse): match on either.
+        self.lanes().into_iter().find(|l| l.bot_id() == id)
+    }
+
+    pub fn pool_for_bot(&self, bot_id: &str) -> Option<Arc<TelegramPool>> {
+        self.lane_for_bot(bot_id).map(|l| l.pool.clone())
     }
 
     pub fn register_bot(&self, bot_id: &str, lane: &Arc<Lane>) {
@@ -1139,6 +1140,10 @@ mod tests {
         assert_eq!(reg.lanes().len(), 2, "a second lane for api_id 2 is ignored");
         assert!(reg.lane_for_api_id(2).is_some());
         assert_eq!(reg.pool_for_bot("200").map(|p| p.workers()), Some(1));
+        assert_eq!(reg.lane_for_bot("200").map(|l| l.api_id), Some(2));
+        assert_eq!(reg.lane_for_bot(" 200 ").map(|l| l.api_id), Some(2));
+        assert!(reg.lane_for_bot("").is_none());
+        assert!(reg.lane_for_bot("999").is_none());
         assert!(reg.pool_for_bot("").is_none());
         assert!(reg.pool_for_bot("999").is_none());
         assert_eq!(reg.default_lane().api_id, 1);

@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::cache;
 use crate::config::wp_api_base;
-use crate::httpc::{http_json, http_json_h_status_body};
+use crate::httpc::http_json_h_status_body;
 use crate::log::log;
 use crate::session::{get_bot_id, get_bot_pool, pick_pool_bot};
 use crate::storage::now;
@@ -370,10 +370,54 @@ pub fn dead_bot_result(v: &Value) -> bool {
     }
 }
 
-/// The origin's two shapes for "this bot can never resolve again": the `410`
-/// status and the `bot_dead` flag in the body.
+/// The origin's STRUCTURED dead-destination verdict.
+///
+/// The patched plugin no longer relies on the `bot_dead` flag alone: it answers a
+/// machine-readable envelope with the action it wants taken (measured 2026-12-03
+/// against the live lanes):
+///
+/// ```text
+/// HTTP/1.1 410 Gone
+/// {"ok":0,"short_code":"IQ6M6P","bot_id":8897924874,"retry_after":0,
+///  "message":"destination bot is deactivated - reset and enrol a new bot",
+///  "stage":"dest_dead","tried":0,"b2b_flood":false,"hard":true,"action":"reenroll"}
+/// ```
+///
+/// The BATCH endpoint answers the same envelope with `short_codes` instead of
+/// `short_code`. `stage`/`action` are read because they are the fields the origin
+/// means a client to act on: `hard` rules a retry out, and `reenroll` is the
+/// instruction to reset the binding and lease a new bot. Keying only on the 410
+/// status would miss it wherever the body survives without the status (the batch
+/// call used to drop it entirely), and keying on prose ("deactivated") would break
+/// the next time the sentence changes.
+pub fn dest_dead_verdict(v: &Value) -> bool {
+    let stage = v.get("stage").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if stage.eq_ignore_ascii_case("dest_dead") || stage.eq_ignore_ascii_case("dest_deactivated") {
+        return true;
+    }
+    // Older/narrower envelopes: no `stage`, but still a bot named and the
+    // instruction to re-enrol. Without a bot id it is not about a bot.
+    v.get("action").and_then(|x| x.as_str()).unwrap_or("").trim().eq_ignore_ascii_case("reenroll")
+        && !verdict_bot_id(v).is_empty()
+}
+
+/// The bot id an origin verdict names, whether it is quoted or a JSON number.
+///
+/// The live envelope sends `"bot_id":8897924874` — a NUMBER. `jstr()`/`as_str()`
+/// read that as empty, and the heal would then have re-enrolled the caller's bot
+/// id instead of the one the origin actually deactivated.
+pub fn verdict_bot_id(v: &Value) -> String {
+    match v.get("bot_id") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The origin's shapes for "this bot can never resolve again": the `410` status,
+/// the `bot_dead` flag, and the structured `dest_dead` envelope.
 fn dead_verdict(v: &Value, status: u16) -> bool {
-    if dead_bot_result(v) {
+    if dead_bot_result(v) || dest_dead_verdict(v) {
         return true;
     }
     if status != 410 {
@@ -412,6 +456,15 @@ fn retire_if_dead(bot: &str, res: &mut Value, status: u16) -> bool {
         &serde_json::json!({"bot_id": bot, "status": status, "reason": reason}),
     );
     crate::session::mark_bot_dead(bot, &reason);
+    // A LANE'S BOT IS NOT IN THE POOL, so retiring it is not the whole repair.
+    //
+    // The binding lives in `api_ids.json`, and nothing there notices a dead bot:
+    // the lane stayed pinned to an id whose session had just been deleted, was
+    // excluded from every body, and served nothing until the process restarted.
+    // The origin's own instruction is `"action":"reenroll"`, so the lane is reset
+    // and re-leased here — detached, because a lease plus a login must not delay
+    // the answer this verdict arrived on.
+    crate::session::heal_lane_after_dead_bot(bot, &reason);
     true
 }
 
@@ -1059,7 +1112,15 @@ async fn resolve_shortcode_status_inner(
     // A bot the origin has already retired is not asked again: the verdict is
     // recorded in `dead_bots.json`, and re-asking costs the player an origin
     // round-trip for an answer we already have.
+    //
+    // It is also a heal trigger: a lane can still be bound to that id (the verdict
+    // landed through the batch path, or in an earlier process), and a request that
+    // names it is the only proof the binding is still live and still wrong.
     if crate::session::is_bot_dead(&bot) {
+        crate::session::heal_lane_after_dead_bot(
+            &bot,
+            "the origin had already retired this bot",
+        );
         return (
             serde_json::json!({
                 "ok": 0,
@@ -1577,8 +1638,32 @@ pub async fn resolve_shortcodes_batch_ext(
             ("short_codes".to_string(), chunk.join(",")),
             ("bot_id".to_string(), effective.clone()),
         ];
-        let res = http_json(&url, &params, "GET", timeout).await;
+        // THE 4xx BODY IS THE VERDICT, and on this endpoint it is the ONLY place
+        // the dead-destination envelope appears. `http_json()` discards a non-2xx
+        // body, so a batch answered with `410 {"stage":"dest_dead",
+        // "short_codes":[...],"action":"reenroll"}` reached every caller as "the
+        // origin did not answer for these codes" — nothing retired the bot, nothing
+        // re-enrolled it, and the same lane bot was asked again on the next list.
+        let (res, status) = http_json_h_status_body(&url, &params, "GET", timeout, &[]).await;
         origin_calls += 1;
+        if dest_dead_verdict(&res) {
+            let dead = {
+                let quoted = verdict_bot_id(&res);
+                if quoted.is_empty() {
+                    effective.clone()
+                } else {
+                    quoted
+                }
+            };
+            let mut verdict = res;
+            // Retires the row AND re-enrols the api_id lane it belongs to (see
+            // `session::heal_lane_after_dead_bot`).
+            retire_if_dead(&dead, &mut verdict, status);
+            // No later chunk can do better: the bot the whole call is bound to is
+            // gone. The caller's per-code fallback answers from the recorded dead
+            // verdict without another origin call.
+            break;
+        }
         // A batch answer can be the origin's way of saying "slow down". Learn it
         // here as well, or a batch-only design has no feedback signal at all
         // (this used to be reachable only from the singular ladder).
@@ -2251,6 +2336,38 @@ mod tests {
         ));
         assert!(!dead_verdict(&serde_json::json!({"ok": 1, "file_id_mt": "AQADx"}), 200));
         assert!(!dead_verdict(&Value::Null, 0));
+    }
+
+    /// The live `410 dest_dead` envelope (2026-12-03, an api_id lane) carries NO
+    /// `bot_dead` flag: `stage`/`action` are the verdict, and the bot id is a JSON
+    /// NUMBER. Missing either half is what leaves a lane bound to a deactivated bot.
+    #[test]
+    fn the_structured_dest_dead_envelope_is_a_verdict_without_a_bot_dead_flag() {
+        let single = serde_json::json!({
+            "ok": 0, "short_code": "IQ6M6P", "bot_id": 8897924874i64, "retry_after": 0,
+            "message": "destination bot is deactivated - reset and enrol a new bot",
+            "stage": "dest_dead", "tried": 0, "b2b_flood": false, "hard": true,
+            "action": "reenroll"
+        });
+        assert!(!dead_bot_result(&single), "the new envelope has no bot_dead flag");
+        assert!(dest_dead_verdict(&single));
+        assert!(dead_verdict(&single, 410));
+        // The batch endpoint answers the same envelope with `short_codes`.
+        let mut batch = single.clone();
+        batch["short_codes"] = serde_json::json!(["IQ6M6P", "oR4H2k"]);
+        assert!(dest_dead_verdict(&batch));
+        // The heal must name the bot the origin deactivated, not the caller's.
+        assert_eq!(verdict_bot_id(&single), "8897924874");
+        assert_eq!(verdict_bot_id(&serde_json::json!({"bot_id": " 42 "})), "42");
+        assert_eq!(verdict_bot_id(&serde_json::json!({"bot_id": null})), "");
+        assert_eq!(verdict_bot_id(&serde_json::json!({})), "");
+
+        // A stage about the FILE, or a `reenroll` that names no bot, must not
+        // retire a healthy lane bot.
+        assert!(!dest_dead_verdict(&serde_json::json!({"ok": 0, "stage": "file_dead"})));
+        assert!(!dest_dead_verdict(&serde_json::json!({"ok": 0, "action": "reenroll"})));
+        assert!(!dest_dead_verdict(&serde_json::json!({"ok": 1, "file_id_mt": "AQADx"})));
+        assert!(!dest_dead_verdict(&Value::Null));
     }
 
     /// Entries already on disk from an older build must read as a MISS, not as a

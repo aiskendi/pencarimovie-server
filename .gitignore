@@ -437,3 +437,6 @@ CROSS-PLATFORM.md
 /analyze_h12.js
 /analyze_h12.mjs
 /resolved
+
+# local agent notes (routing docs, journals, plans) - not part of the product
+.ai/

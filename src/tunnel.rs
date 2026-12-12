@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::diagnostics::get_device_id;
@@ -715,6 +716,23 @@ pub async fn pid_alive(pid: i64, metrics_port: u16) -> bool {
     {
         crate::session::pid_still_running(pid)
     }
+}
+
+/// Is cloudflared actually SERVING? `Some(true)` when its own `/ready` says
+/// `"status":200`, `Some(false)` on anything else (503, a body without the field,
+/// a closed port), `None` when there is no metrics port to ask.
+///
+/// Deliberately not folded into [`pid_alive`]: that answer feeds the kill/leftover
+/// logic and `/api/tunnel/status`, and both must keep meaning "the process is
+/// there". On 2026-12-10 a cloudflared pid stayed alive with `/ready` answering 503
+/// for 13 hours — the process was there, the tunnel was not. Two questions, two
+/// answers.
+async fn connector_ready(metrics_port: u16) -> Option<bool> {
+    if metrics_port == 0 {
+        return None;
+    }
+    let body = local_http_get(&format!("http://127.0.0.1:{}/ready", metrics_port), 1).await;
+    Some(body.to_ascii_lowercase().contains("\"status\":200"))
 }
 
 /// `fd_tunnel_kill_pid()`.
@@ -1484,6 +1502,26 @@ pub async fn wait_for_connector(timeout_secs: u64, metrics_port: u16, pid: i64) 
     false
 }
 
+/// Wait, bounded, for cloudflared's own `/ready` to answer 200.
+///
+/// Not [`wait_for_connector`]: that one also accepts a log marker, and the log is
+/// what lied overnight — the process had logged "Registered tunnel connection"
+/// hours earlier while `/ready` answered 503 the whole time. A URL must only be
+/// published on the live answer.
+async fn wait_for_ready(timeout_secs: u64, metrics_port: u16, pid: i64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if connector_ready(metrics_port).await == Some(true) {
+            return true;
+        }
+        if !pid_alive(pid, 0).await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
 /// `fd_tunnel_wait_for_url()`: prefer the live metrics answer, accept a log line
 /// once it has stayed there for 8 s (a URL that only ever appeared in a log and
 /// never in metrics is usually a dead connector).
@@ -1550,6 +1588,74 @@ fn register_disabled() -> bool {
     matches!(env("PM_TUNNEL_NO_REGISTER"), Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Did a relay answer carry `ok:true`? The primary answers a bool today and `1`
+/// from the older PHP; everything else — including the empty object
+/// `http_json()` returns when the request never completed — is a failure.
+fn relay_ok(res: &Value) -> bool {
+    match res.get("ok") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// Tell the relay which URL this device serves, and say whether it took it.
+///
+/// The same two POSTs as the PHP's detached worker (origin first, relay second)
+/// and the same 10 s / 5 s timeouts — what changed is that the answer is RETURNED
+/// instead of only logged, so a caller can retry one that never landed. The
+/// second POST stays best-effort even when the first failed: the relay is the one
+/// that maps the stable `*-tunnel` name and it may be the only one up.
+pub async fn register_worker(tunnel_url: &str) -> bool {
+    // `PM_TUNNEL_NO_REGISTER=1` must suppress EVERY registration, this one
+    // included: `tools/probe_tunnel.mjs` stubs a run and must not publish it.
+    if register_disabled() {
+        return false;
+    }
+    let payload = vec![
+        ("shortId".to_string(), get_device_id()),
+        ("tunnelUrl".to_string(), tunnel_url.to_string()),
+    ];
+    let primary = format!("{}/tunnel/register", crate::config::wp_api_base());
+    let res = httpc::http_json(&primary, &payload, "POST", 10).await;
+    let ok = relay_ok(&res);
+    log(
+        "tunnel register",
+        &json!({"url": tunnel_url, "ok": res.get("ok").cloned().unwrap_or(Value::Null), "accepted": ok}),
+    );
+    let _ = httpc::http_json(
+        "https://tunnel.pencarimovie.com/api/tunnel/register",
+        &payload,
+        "POST",
+        5,
+    )
+    .await;
+    ok
+}
+
+/// Record one registration attempt in `state.json` — only NEW keys, which the
+/// PHP (which shares this file byte for byte) ignores.
+///
+/// `last_registered_url` is the last URL the primary ACCEPTED, not the last one
+/// tried: the supervisor compares the live URL against it, and a failed attempt
+/// must leave the old name in place so the next tick still sees the difference.
+fn record_register_outcome(tunnel_url: &str, ok: bool) {
+    let mut state = load_state();
+    state["last_register_ok"] = json!(ok);
+    state["last_register_at"] = json!(now());
+    if ok {
+        state["last_registered_url"] = json!(tunnel_url);
+        state["register_failures"] = json!(0);
+    } else {
+        // Counted so the retry can back off instead of hammering a relay that is
+        // answering `ok:0`, or not answering at all.
+        let failures = st_i64(&state, "register_failures").max(0) + 1;
+        state["register_failures"] = json!(failures);
+    }
+    save_state(&state);
+}
+
 /// `fd_tunnel_register_worker_async()`: tell the relay which URL this device is
 /// serving (or `""` to clear it). Fire-and-forget on a tokio task — the PHP used
 /// a detached CLI worker for the same reason: it measured 8-9 s per call and no
@@ -1563,43 +1669,86 @@ pub fn register_worker_async(tunnel_url: &str) {
     }
     let url = tunnel_url.to_string();
     tokio::spawn(async move {
-        let payload = vec![
-            ("shortId".to_string(), get_device_id()),
-            ("tunnelUrl".to_string(), url.clone()),
-        ];
-        let primary = format!("{}/tunnel/register", crate::config::wp_api_base());
-        let res = httpc::http_json(&primary, &payload, "POST", 10).await;
-        log(
-            "tunnel register",
-            &json!({"url": url, "ok": res.get("ok").cloned().unwrap_or(Value::Null)}),
-        );
-        let _ = httpc::http_json(
-            "https://tunnel.pencarimovie.com/api/tunnel/register",
-            &payload,
-            "POST",
-            5,
-        )
-        .await;
+        let ok = register_worker(&url).await;
+        // An empty URL is `disable()` clearing the relay's entry, and `disable`
+        // deletes `state.json` immediately afterwards: recording that outcome
+        // would recreate the file it just removed.
+        if !url.is_empty() {
+            record_register_outcome(&url, ok);
+        }
     });
 }
 
 // ─── lifecycle ──────────────────────────────────────────────────────────────
 
+/// One restart at a time, whoever asked for it.
+///
+/// The status poll (`get_tunnel_status`) and the supervisor both reach
+/// `auto_restart`, and each of them decides on a state file it read BEFORE the
+/// other wrote the new pid. Without this gate the loser's `kill_leftovers()` runs
+/// after the winner's `spawn()` and kills the connector it just started, or two
+/// connectors are left fighting over one metrics port. A refused caller costs
+/// nothing: its next tick re-reads the state, sees the new pid and stops.
+static RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// The cooldown between two restarts, whatever path asked for them.
+const RESTART_COOLDOWN_SECS: i64 = 20;
+
+/// The cooldown as a pure question, so the forced path provably keeps it: two
+/// attempts 5 s apart must not both spawn.
+fn restart_cooldown_elapsed(last_attempt: i64, now_secs: i64) -> bool {
+    last_attempt <= 0 || now_secs.saturating_sub(last_attempt) >= RESTART_COOLDOWN_SECS
+}
+
 /// `fd_tunnel_auto_restart()`: the state says the tunnel should be up but the
 /// process is gone → spawn it again. A 20 s cooldown stops a restart loop when
 /// cloudflared cannot actually run.
 pub async fn auto_restart(server_port: u16) -> bool {
+    auto_restart_inner(server_port, false).await
+}
+
+/// Restart even though the process still exists, because `/ready` says it is not
+/// serving. Skips ONLY the `pid_alive` early return: the `RESTARTING` gate, the
+/// enable-in-flight check, the 20 s cooldown, `kill_leftovers()`, the spawn, the
+/// URL wait and the (readiness-gated) registration are the same code as
+/// [`auto_restart`], so a wedged connector is replaced exactly like a dead one.
+pub async fn auto_restart_force(server_port: u16) -> bool {
+    auto_restart_inner(server_port, true).await
+}
+
+async fn auto_restart_inner(server_port: u16, force: bool) -> bool {
+    if RESTARTING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    // Cleared even if the body unwinds, so one panic cannot leave the tunnel
+    // permanently unrevivable — the PHP could not get stuck this way because each
+    // request was its own process.
+    struct RestartGuard;
+    impl Drop for RestartGuard {
+        fn drop(&mut self) {
+            RESTARTING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = RestartGuard;
+    // An `enable` in flight owns the process lifecycle: it kills leftovers, spawns
+    // and waits for the connector itself, so reviving underneath it would leave
+    // two cloudflared processes and one pid file.
+    if is_starting() {
+        return false;
+    }
     let mut state = load_state();
     if !st_bool(&state, "enabled") {
         return false;
     }
     let pid = st_i64(&state, "pid");
     let metrics = st_i64(&state, "metrics_port").max(0) as u16;
-    if pid > 1 && pid_alive(pid, metrics).await {
+    // `force` exists for the readiness gate: a wedged connector has a live pid, so
+    // this is the ONE early return it must skip. Everything below is shared.
+    if !force && pid > 1 && pid_alive(pid, metrics).await {
         return false;
     }
     let last_attempt = st_i64(&state, "restart_attempt_at");
-    if last_attempt > 0 && now() - last_attempt < 20 {
+    if !restart_cooldown_elapsed(last_attempt, now()) {
         return false;
     }
 
@@ -1653,7 +1802,20 @@ pub async fn auto_restart(server_port: u16) -> bool {
     if !live.is_empty() {
         url = live;
     }
-    register_worker_async(&url);
+    // A URL is not a working tunnel: cloudflared publishes it before (and sometimes
+    // without ever) reaching the edge — overnight one was published while `/ready`
+    // answered 503 for 13 h, over a mapping that had worked. Publish only on the
+    // live readiness answer; if it never comes, leave the previous mapping alone.
+    // The readiness gate replaces this process on a later tick, so nothing is
+    // stranded by staying silent here.
+    if wait_for_ready(30, metrics_port, new_pid).await {
+        register_worker_async(&url);
+    } else {
+        log(
+            "tunnel auto-restart: connector never became ready, not publishing",
+            &json!({"pid": new_pid, "url": url}),
+        );
+    }
 
     state["enabled"] = json!(true);
     state["pid"] = json!(new_pid);
@@ -1665,6 +1827,288 @@ pub async fn auto_restart(server_port: u16) -> bool {
     write_pid(new_pid);
     log("tunnel auto-restarted", &json!({"pid": new_pid, "url": state["tunnel_url"]}));
     true
+}
+
+// ─── supervisor (the watchdog that does not need a dashboard) ───────────────
+
+/// How often the supervisor looks. The PHP only looked when `/api/tunnel/status`
+/// was requested, so its cadence was "however often a browser was open".
+const SUPERVISE_TICK: Duration = Duration::from_secs(30);
+
+/// A quick tunnel's URL is republished at most this often.
+const REGISTER_HEARTBEAT_SECS: i64 = 300;
+
+/// How often an UNCHANGED URL is republished anyway. The registry entry is not
+/// ours alone — a 7-day TTL, an eviction under memory pressure on the relay box, a
+/// Redis restart, or the WordPress transient fallback can lose it while cloudflared
+/// keeps running with the same `*.trycloudflare.com` name, and then the stable
+/// `*-tunnel` host 502s forever with nothing to detect it. This refresh is what
+/// heals that. It is THE knob to loosen if the install count makes the writes
+/// expensive: nothing depends on the number beyond how long a lost entry stays
+/// lost.
+const REGISTER_REFRESH_SECS: i64 = 900;
+
+/// Should this tick revive cloudflared? Pure, so two rules are tests rather than
+/// promises: a disabled tunnel is never restarted (nothing may invent intent from
+/// `token.txt`, which outlives `disable`), and a tunnel whose process is alive is
+/// left alone.
+fn restart_due(state: &Value, alive: bool) -> bool {
+    st_bool(state, "enabled") && !alive
+}
+
+/// How long a just-started connector may answer `/ready` non-200 before that is a
+/// fault rather than startup.
+const SPAWN_GRACE_SECS: i64 = 90;
+
+/// What the supervisor should do about the connector this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    /// The process is gone: boot-resume / revive.
+    Dead,
+    /// Young (`< 90 s`) AND not serving: unready is normal at startup, so neither
+    /// restart it nor trust its url. A young connector that already answers
+    /// `/ready` is `Ok`, never grace.
+    SpawnGrace,
+    /// The process exists but its own `/ready` does not answer 200: replace it.
+    Unready,
+    /// Confirmed serving, or unjudgeable (no metrics port): publish / do nothing.
+    Ok,
+}
+
+/// The verdict table, pure so the boundary is a test. A process that is gone is
+/// `Dead` whatever `/ready` said; with no metrics port readiness cannot be judged,
+/// so today's behaviour (`Ok`) is kept. Readiness is consulted BEFORE the age, so a
+/// connector that is already serving is never held in grace — the grace exists to
+/// excuse unreadiness during startup, never to hide confirmed readiness.
+fn tunnel_health(process_alive: bool, ready: Option<bool>, started_at: i64, now: i64) -> Health {
+    if !process_alive {
+        return Health::Dead;
+    }
+    let Some(ready) = ready else {
+        return Health::Ok;
+    };
+    if ready {
+        return Health::Ok;
+    }
+    if now.saturating_sub(started_at) < SPAWN_GRACE_SECS {
+        return Health::SpawnGrace;
+    }
+    Health::Unready
+}
+
+/// The wait before the NEXT forced replacement: 120, 240, 480, then 900 s. Streak 0
+/// never waits — the first detection must be fast, because the tunnel is dead for
+/// users right now. The ladder exists because every restart means a new
+/// `trycloudflare` hostname and a new Cloudflare registration, which are
+/// rate-limited, so an outage must not become a restart storm.
+fn unready_backoff(streak: i64) -> i64 {
+    match streak.max(0) {
+        0 => 0,
+        1 => 120,
+        2 => 240,
+        3 => 480,
+        _ => 900,
+    }
+}
+
+/// Is the escalated wait over? Measured from the last FORCED attempt, which the
+/// caller records before it restarts.
+fn unready_restart_due(state: &Value, now_secs: i64) -> bool {
+    let streak = st_i64(state, "unready_restarts").max(0);
+    if streak == 0 {
+        return true;
+    }
+    let last = st_i64(state, "unready_restart_at");
+    now_secs.saturating_sub(last) >= unready_backoff(streak)
+}
+
+/// Publishing is gated on CONFIRMED readiness: only `Ok` may publish, full stop.
+///
+/// `SpawnGrace` is excluded because it is only reached when `/ready` is NOT 200
+/// within the first 90 s — the restart path has just spent its own 30 s readiness
+/// window on exactly that connector and declined to publish, so letting the
+/// heartbeat write the same URL 30-90 s later would undo the rule this gate exists
+/// for. The grace still does its own job: a young unready connector is not
+/// restarted, and its episode is not reset.
+fn publish_allowed(health: Health) -> bool {
+    health == Health::Ok
+}
+
+/// Clear the unreadiness episode once the connector is serving, or was replaced
+/// because its process died. Writes only when there is something to clear, so a
+/// healthy tunnel does not rewrite `state.json` every 30 s.
+fn clear_unready_episode() {
+    let mut state = load_state();
+    if st_i64(&state, "unready_restarts") == 0 && st_i64(&state, "unready_since") == 0 {
+        return;
+    }
+    state["unready_restarts"] = json!(0);
+    state["unready_since"] = json!(0);
+    save_state(&state);
+}
+
+/// How long to wait before retrying a registration that failed: 30 s, then 60,
+/// then 120, then the normal 5-minute heartbeat. Bounded on purpose — a relay
+/// that is down for hours must not become a 30 s request loop.
+fn register_backoff(failures: i64) -> i64 {
+    match failures.max(1) {
+        1 => 30,
+        2 => 60,
+        3 => 120,
+        _ => REGISTER_HEARTBEAT_SECS,
+    }
+}
+
+/// Is this tick allowed to (re-)publish `url` to the relay?
+///
+/// Pure, so the schedule is pinned by tests. The rule is "at most every 5 minutes
+/// AND only when the URL differs" for a NEW name, plus a slow refresh for the name
+/// the relay already has: the entry itself can be LOST while the URL did not
+/// change (TTL expiry, eviction, a Redis restart), so "the registry matches us"
+/// can never be assumed just because we were the last writer. Attempts are
+/// throttled on the ATTEMPT clock — the heartbeat on a good last answer, the
+/// backoff ladder on a bad one.
+fn heartbeat_due(state: &Value, url: &str, now_secs: i64) -> bool {
+    if !st_bool(state, "enabled") || url.is_empty() {
+        return false;
+    }
+    // A NAMED tunnel's hostname is fixed server-side, in the ingress config
+    // Cloudflare holds. The relay is not what publishes that name, so writing a
+    // URL for it could only replace a working mapping with a wrong one.
+    if !st_str(state, "tunnel_token").is_empty() {
+        return false;
+    }
+    let last = st_i64(state, "last_register_at");
+    let failures = st_i64(state, "register_failures").max(0);
+    if url == st_str(state, "last_registered_url") {
+        // Nothing to publish, but the mapping is not ours to trust: refresh it on
+        // the slow clock. A refresh that FAILED goes back on the ladder, so one
+        // transient error cannot leave the entry lost for 15 minutes.
+        if failures > 0 {
+            return now_secs.saturating_sub(last) >= register_backoff(failures);
+        }
+        return now_secs.saturating_sub(last) >= REGISTER_REFRESH_SECS;
+    }
+    if last <= 0 {
+        // Never attempted on this install, or a fresh boot: publish on this tick
+        // rather than sitting out a window that has no previous attempt in it.
+        return true;
+    }
+    let wait = if failures == 0 {
+        REGISTER_HEARTBEAT_SECS
+    } else {
+        register_backoff(failures)
+    };
+    now_secs.saturating_sub(last) >= wait
+}
+
+/// `fd_tunnel_supervise()` — the part the PHP never had.
+///
+/// Every way a tunnel came back to life was a `/api/tunnel/status` poll
+/// (`get_tunnel_status` → `auto_restart`), so a headless install — a phone in a
+/// drawer, a box with no browser — stayed dead until a human opened the page
+/// (audit gaps G1/G2). This loop is that poll with no browser attached: first
+/// pass immediate, so a reboot resumes the tunnel within seconds.
+///
+/// It also owns the quick-tunnel heartbeat, which has two jobs: a CHANGED URL is
+/// published immediately, and an UNCHANGED one is refreshed every 15 minutes so an
+/// entry the relay lost (TTL, eviction, a Redis restart) heals without a restart —
+/// a `*.trycloudflare.com` URL lives only as long as its one cloudflared process,
+/// so a mapping nobody refreshes is exactly the dead URL users report hours in.
+///
+/// And it owns the readiness gate: a process that is alive but whose own `/ready`
+/// does not answer 200 is replaced, not believed (measured 2026-12-10: 13 hours of
+/// pid-alive with `/ready` 503), and nothing is published for a connector that is
+/// not serving.
+///
+/// Spawned exactly once, from `main`, after the listener binds.
+pub async fn supervise(server_port: u16) {
+    log(
+        "tunnel supervisor started",
+        &json!({"tick_secs": SUPERVISE_TICK.as_secs()}),
+    );
+    loop {
+        supervise_once(server_port).await;
+        // One decision per tick: the sleep IS the rate limit, so a relay that is
+        // failing can only be retried by the backoff, never by a tight loop.
+        tokio::time::sleep(SUPERVISE_TICK).await;
+    }
+}
+
+/// One pass, apart from the loop so a boot check can run it without waiting out
+/// a tick.
+async fn supervise_once(server_port: u16) {
+    // A restart owns the lifecycle for up to ~90 s (URL wait + readiness wait).
+    // Judging the connector mid-spawn would read the OLD pid's `/ready` answer
+    // against a tunnel that is still being built.
+    if RESTARTING.load(Ordering::SeqCst) {
+        return;
+    }
+    let state = load_state();
+    let pid = read_pid_at(&pid_path(), &state);
+    let metrics = st_i64(&state, "metrics_port").max(0) as u16;
+    let alive = pid_alive(pid, metrics).await;
+    let ready = connector_ready(metrics).await;
+    let health = tunnel_health(alive, ready, st_i64(&state, "started_at"), now());
+
+    if restart_due(&state, alive) {
+        // The status poll's own path, so the 20 s cooldown, the state writes and
+        // the `.last_autorestart` stamp all stay in one place.
+        log(
+            "tunnel supervisor: reviving cloudflared",
+            &json!({"port": server_port}),
+        );
+        let _ = auto_restart(server_port).await;
+        clear_unready_episode();
+        return;
+    }
+    // A named tunnel's hostname is fixed server-side: a restart cannot rotate it and
+    // the relay does not publish it, so unreadiness is not a reason to replace one.
+    if health == Health::Unready && st_str(&state, "tunnel_token").is_empty() {
+        let now_secs = now();
+        if !unready_restart_due(&state, now_secs) {
+            return;
+        }
+        // Record the forced attempt BEFORE it runs: a panic, or a restart that
+        // outlives this tick, must not fire again on the next one — and the
+        // escalation window is measured from here.
+        let streak = st_i64(&state, "unready_restarts").max(0) + 1;
+        let mut next = state.clone();
+        if st_i64(&next, "unready_since") <= 0 {
+            next["unready_since"] = json!(now_secs);
+        }
+        next["unready_restarts"] = json!(streak);
+        next["unready_restart_at"] = json!(now_secs);
+        save_state(&next);
+        log(
+            "tunnel supervisor: cloudflared is alive but not ready, replacing it",
+            &json!({"pid": pid, "ready": ready, "streak": streak, "next_wait_secs": unready_backoff(streak)}),
+        );
+        let _ = auto_restart_force(server_port).await;
+        return;
+    }
+    if !publish_allowed(health) {
+        // Unready already returned above; Dead and SpawnGrace publish nothing.
+        return;
+    }
+    clear_unready_episode();
+    let url = st_str(&state, "tunnel_url");
+    // `PM_TUNNEL_NO_REGISTER=1` is the probe's contract: no registration at all,
+    // heartbeat included. `heartbeat_due()` is false for a disabled or named
+    // tunnel, for an unchanged URL, and inside the retry window.
+    if register_disabled() || !heartbeat_due(&state, &url, now()) {
+        return;
+    }
+    let ok = register_worker(&url).await;
+    if ok {
+        log(
+            "tunnel supervisor: republished the quick tunnel",
+            &json!({"url": url}),
+        );
+    } else {
+        log("tunnel supervisor: registration failed", &json!({"url": url}));
+    }
+    record_register_outcome(&url, ok);
 }
 
 /// `fd_get_tunnel_status()`. Also the watchdog: when the state says enabled but
@@ -2726,5 +3170,386 @@ mod tests {
         let only_one = read_logs_at(&log_file, &dir.join("absent.log"));
         assert_eq!(only_one, "LINE-A\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── the supervisor's rules (boot resume, heartbeat, retry) ──────────────
+
+    /// A `state.json` as a running QUICK tunnel leaves it.
+    fn quick_state(url: &str) -> Value {
+        json!({
+            "enabled": true,
+            "pid": 4321,
+            "tunnel_url": url,
+            "local_port": 8088,
+            "metrics_port": 20241,
+        })
+    }
+
+    /// The whole point of the supervisor: a disabled tunnel is never revived, and
+    /// `token.txt` on its own is not a request to serve it. `disable` keeps the
+    /// token on purpose (the dashboard pre-fills from it), so treating it as
+    /// intent would start a tunnel the user turned off.
+    #[test]
+    fn a_disabled_tunnel_is_never_restarted_or_registered() {
+        let dir = tmp_dir("supervise-disabled");
+        std::fs::write(dir.join("token.txt"), "eyJhIjoiYWNjb3VudCIsInQiOiJ0In0").unwrap();
+        let from_token_only = load_state_at(&dir.join("state.json"));
+        assert!(!st_str(&from_token_only, "tunnel_token").is_empty(), "token.txt is read");
+        assert!(!restart_due(&from_token_only, false), "a stored token must not resume a tunnel");
+        assert!(
+            !heartbeat_due(&from_token_only, "https://a.trycloudflare.com", 1_000_000),
+            "a stored token must not publish a URL"
+        );
+        assert!(!heartbeat_due(
+            &json!({"enabled": false, "tunnel_url": "https://a.trycloudflare.com"}),
+            "https://a.trycloudflare.com",
+            1_000_000
+        ));
+
+        // A live process is left alone; a dead one under `enabled` is revived.
+        assert!(restart_due(&json!({"enabled": true}), false));
+        assert!(!restart_due(&json!({"enabled": true}), true));
+        assert!(!restart_due(&json!({"enabled": false}), false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unchanged URL is not "nothing to do": the registry entry itself can be
+    /// lost while cloudflared keeps running on the same name, so the same name is
+    /// refreshed on a slow clock — silent at 899 s, due at 900 s.
+    #[test]
+    fn heartbeat_refreshes_an_unchanged_url_and_throttles_a_changed_one() {
+        let now = 1_000_000;
+        let mut state = quick_state("https://a.trycloudflare.com");
+        state["last_registered_url"] = json!("https://a.trycloudflare.com");
+        state["last_register_at"] = json!(now - 899);
+        assert!(!heartbeat_due(&state, "https://a.trycloudflare.com", now));
+        state["last_register_at"] = json!(now - 900);
+        assert!(heartbeat_due(&state, "https://a.trycloudflare.com", now));
+
+        // A refresh that FAILED goes back on the ladder (30 s), not the 15-minute
+        // refresh window: one transient error must not leave the entry lost.
+        state["register_failures"] = json!(1);
+        state["last_register_at"] = json!(now - 29);
+        assert!(!heartbeat_due(&state, "https://a.trycloudflare.com", now));
+        state["last_register_at"] = json!(now - 30);
+        assert!(heartbeat_due(&state, "https://a.trycloudflare.com", now));
+        state["register_failures"] = json!(0);
+
+        // A URL the relay has never accepted is due on this tick ...
+        state["last_register_at"] = json!(now - 300);
+        assert!(heartbeat_due(&state, "https://b.trycloudflare.com", now));
+
+        // ... and then the window for a NEW name is 5 minutes, not 30 seconds.
+        state["last_registered_url"] = json!("https://b.trycloudflare.com");
+        state["last_register_at"] = json!(now - 299);
+        assert!(!heartbeat_due(&state, "https://c.trycloudflare.com", now));
+        state["last_register_at"] = json!(now - 300);
+        assert!(heartbeat_due(&state, "https://c.trycloudflare.com", now));
+
+        // No URL published yet at all -> nothing to register.
+        assert!(!heartbeat_due(&quick_state(""), "", now));
+    }
+
+    /// The failure this fixes: cloudflared restarts, gets a new
+    /// `*.trycloudflare.com` host, and the relay keeps handing out the dead one.
+    /// A changed URL must be published on the next tick, not after a whole
+    /// heartbeat period.
+    #[test]
+    fn a_changed_url_is_published_on_the_next_tick() {
+        let now = 2_000_000;
+        let mut state = quick_state("https://new-host.trycloudflare.com");
+        state["last_registered_url"] = json!("https://old-host.trycloudflare.com");
+        // never attempted on this install (fresh boot, or the URL just appeared)
+        state["last_register_at"] = json!(0);
+        assert!(heartbeat_due(&state, "https://new-host.trycloudflare.com", now));
+        // and hours after the last attempt, without waiting for anything else
+        state["last_register_at"] = json!(now - 3 * 3600);
+        assert!(heartbeat_due(&state, "https://new-host.trycloudflare.com", now));
+    }
+
+    /// A NAMED tunnel's hostname is fixed server-side (the ingress config), so it
+    /// must never be heartbeat-registered or have its URL rewritten — even with a
+    /// changed URL, no prior attempt and `enabled: true`.
+    #[test]
+    fn a_named_tunnel_is_never_heartbeat_registered() {
+        let now = 3_000_000;
+        let mut state = quick_state("https://named.pencarimovie.com");
+        state["tunnel_token"] = json!("eyJhIjoiYWNjb3VudCIsInQiOiJ0dW5uZWwifQ");
+        state["last_registered_url"] = json!("https://old.pencarimovie.com");
+        state["last_register_at"] = json!(0);
+        assert!(!heartbeat_due(&state, "https://named.pencarimovie.com", now));
+
+        // The identical quick tunnel IS due: the token is the only difference.
+        state["tunnel_token"] = json!("");
+        assert!(heartbeat_due(&state, "https://named.trycloudflare.com", now));
+    }
+
+    /// A relay that answers `ok:0`, or not at all, is retried on a ladder — not on
+    /// every 30 s tick and not once an hour.
+    #[test]
+    fn a_failed_registration_retries_with_a_bounded_backoff() {
+        assert_eq!(register_backoff(1), 30);
+        assert_eq!(register_backoff(2), 60);
+        assert_eq!(register_backoff(3), 120);
+        assert_eq!(register_backoff(4), REGISTER_HEARTBEAT_SECS);
+        assert_eq!(register_backoff(99), REGISTER_HEARTBEAT_SECS);
+        assert_eq!(REGISTER_HEARTBEAT_SECS, 300);
+
+        let now = 4_000_000;
+        let mut state = quick_state("https://new.trycloudflare.com");
+        state["last_registered_url"] = json!("https://old.trycloudflare.com");
+        state["register_failures"] = json!(1);
+        state["last_register_at"] = json!(now - 29);
+        assert!(!heartbeat_due(&state, "https://new.trycloudflare.com", now));
+        state["last_register_at"] = json!(now - 30);
+        assert!(heartbeat_due(&state, "https://new.trycloudflare.com", now));
+
+        // Capped at the heartbeat: the ladder never waits longer than 5 minutes.
+        state["register_failures"] = json!(9);
+        state["last_register_at"] = json!(now - 299);
+        assert!(!heartbeat_due(&state, "https://new.trycloudflare.com", now));
+        state["last_register_at"] = json!(now - 300);
+        assert!(heartbeat_due(&state, "https://new.trycloudflare.com", now));
+    }
+
+    /// A registration counts only when the primary says `ok`. A transport failure
+    /// arrives as `{}` from `http_json()` (it never throws), which must not be
+    /// mistaken for an acceptance — that is what would leave a stale mapping in
+    /// place with `last_registered_url` pointing at it.
+    #[test]
+    fn a_registration_is_only_accepted_on_an_ok_answer() {
+        assert!(relay_ok(&json!({"ok": true})));
+        assert!(relay_ok(&json!({"ok": 1})));
+        assert!(relay_ok(&json!({"ok": "1"})));
+        assert!(!relay_ok(&json!({"ok": false})));
+        assert!(!relay_ok(&json!({"ok": 0})));
+        assert!(!relay_ok(&json!({})));
+        assert!(!relay_ok(&json!({"message": "busy"})));
+    }
+
+    /// `/api/tunnel/status` is polled every 1.5 s by the dashboard and is shared
+    /// with the PHP, so its key set is a wire contract. Both payload literals in
+    /// `get_tunnel_status` are read and compared, so adding, renaming or dropping
+    /// a key fails here instead of in the dashboard.
+    #[test]
+    fn status_payload_keys_are_pinned() {
+        fn payload_keys(text: &str) -> Vec<String> {
+            let mut found: Vec<String> = Vec::new();
+            for raw in text.lines() {
+                let Some(rest) = raw.trim().strip_prefix('"') else {
+                    continue;
+                };
+                let Some(end) = rest.find('"') else {
+                    continue;
+                };
+                let key = &rest[..end];
+                if key.is_empty() || !key.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    continue;
+                }
+                if !rest[end + 1..].trim_start().starts_with(':') {
+                    continue;
+                }
+                if !found.iter().any(|k| k == key) {
+                    found.push(key.to_string());
+                }
+            }
+            found.sort();
+            found
+        }
+
+        let src = include_str!("tunnel.rs");
+        let start = src.find("pub async fn get_tunnel_status").expect("get_tunnel_status");
+        let end = start + src[start..].find("/// `fd_disable_tunnel()`").expect("status end");
+        let body = &src[start..end];
+        // The named branch returns its payload; the quick/off shape is the tail.
+        let split = body.find("\n    json!({").expect("quick payload");
+        let expected: Vec<String> = [
+            "custom_domain",
+            "custom_domains",
+            "device_id",
+            "enabled",
+            "local_port",
+            "manifest_url",
+            "message",
+            "metrics_port",
+            "ok",
+            "pid",
+            "public_url",
+            "running",
+            "started_at",
+            "tunnel_token",
+            "tunnel_url",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(payload_keys(&body[..split]), expected, "named tunnel status keys");
+        assert_eq!(payload_keys(&body[split..]), expected, "quick tunnel status keys");
+    }
+
+    /// The supervisor is spawned with `tokio::spawn` from `main` on Windows, Linux
+    /// and Android, so its future must be Send. This is a COMPILE-time assertion:
+    /// it stops building the moment the loop holds a non-Send value (a
+    /// `MutexGuard`, an `Rc`, a `JoinHandle` from a blocking context) across an
+    /// await — the exact mistake `tokio::spawn` would only report as a confusing
+    /// error at the call site.
+    #[test]
+    fn the_supervisor_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        assert_send(supervise(8088));
+    }
+
+    // ── readiness gate: a wedged connector is replaced, not believed ─────────
+
+    /// The verdict table, both sides of the 90 s boundary included. Readiness is
+    /// asked first: a connector that is already serving is `Ok` however young, and
+    /// only a YOUNG UNREADY one is excused as `SpawnGrace`.
+    #[test]
+    fn the_health_verdict_table_is_exact() {
+        let now = 5_000_000;
+        assert_eq!(tunnel_health(false, Some(true), now - 1000, now), Health::Dead);
+        assert_eq!(tunnel_health(false, None, now - 1000, now), Health::Dead);
+        // No metrics port: cannot judge, so today's behaviour is kept.
+        assert_eq!(tunnel_health(true, None, now - 1000, now), Health::Ok);
+        // 89 s -> grace, 90 s -> judged.
+        assert_eq!(tunnel_health(true, Some(false), now - 89, now), Health::SpawnGrace);
+        assert_eq!(tunnel_health(true, Some(false), now - 90, now), Health::Unready);
+        // A serving connector is never held in grace, however young — and a missing
+        // start time must not override a confirmed ready answer.
+        assert_eq!(tunnel_health(true, Some(true), now - 3600, now), Health::Ok);
+        assert_eq!(tunnel_health(true, Some(true), now - 30, now), Health::Ok);
+        assert_eq!(tunnel_health(true, Some(true), 0, now), Health::Ok);
+        // Alive, unready, past the grace: the overnight failure.
+        assert_eq!(tunnel_health(true, Some(false), now - 3600, now), Health::Unready);
+        // No start time on record cannot claim a grace period.
+        assert_eq!(tunnel_health(true, Some(false), 0, now), Health::Unready);
+    }
+
+    /// 120 / 240 / 480 / 900, capped; streak 0 never waits, because the tunnel is
+    /// dead for users at that moment.
+    #[test]
+    fn the_unready_ladder_escalates_and_caps() {
+        assert_eq!(unready_backoff(0), 0, "the first detection never waits");
+        assert_eq!(unready_backoff(1), 120);
+        assert_eq!(unready_backoff(2), 240);
+        assert_eq!(unready_backoff(3), 480);
+        assert_eq!(unready_backoff(4), 900);
+        assert_eq!(unready_backoff(99), 900, "capped");
+        assert_eq!(unready_backoff(-1), 0, "a corrupt negative streak waits for nothing");
+    }
+
+    /// Half the fix: a connector that is not serving must never have its URL
+    /// published. The heartbeat alone would say yes here (changed URL, hours since
+    /// the last attempt) — the health gate is what stops it, which is exactly what
+    /// did not stop the 07:04Z re-registration overnight.
+    #[test]
+    fn a_wedged_connector_is_never_republished() {
+        let now = 6_000_000;
+        let mut state = quick_state("https://wedged.trycloudflare.com");
+        state["last_registered_url"] = json!("https://old.trycloudflare.com");
+        state["last_register_at"] = json!(now - 3 * 3600);
+        let url = "https://wedged.trycloudflare.com";
+        assert!(heartbeat_due(&state, url, now), "the heartbeat alone would publish");
+
+        let wedged = tunnel_health(true, Some(false), now - 3600, now);
+        assert_eq!(wedged, Health::Unready);
+        assert!(!publish_allowed(wedged), "Unready must never publish");
+        let young = tunnel_health(true, Some(false), now - 30, now);
+        assert_eq!(young, Health::SpawnGrace);
+        assert!(!publish_allowed(young), "a just-spawned unready connector publishes nothing");
+        assert!(publish_allowed(Health::Ok));
+        assert!(!publish_allowed(Health::Dead));
+    }
+
+    /// Two forced restarts 5 s apart must spawn once: the escalation window and the
+    /// 20 s `restart_attempt_at` cooldown both refuse the second one.
+    #[test]
+    fn a_second_forced_restart_inside_the_cooldown_does_nothing() {
+        let t0 = 7_000_000;
+        let mut state = quick_state("https://wedged.trycloudflare.com");
+        // The first wedge: streak 0, no previous attempt — both gates open.
+        assert!(unready_restart_due(&state, t0));
+        assert!(restart_cooldown_elapsed(st_i64(&state, "restart_attempt_at"), t0));
+
+        // A forced attempt records itself BEFORE it runs (supervise_once does this).
+        state["unready_restarts"] = json!(1);
+        state["unready_restart_at"] = json!(t0);
+        state["restart_attempt_at"] = json!(t0);
+
+        // 5 s later neither gate lets a second spawn through.
+        assert!(!unready_restart_due(&state, t0 + 5), "the 120 s escalation window");
+        assert!(
+            !restart_cooldown_elapsed(st_i64(&state, "restart_attempt_at"), t0 + 5),
+            "the 20 s cooldown"
+        );
+        // ... and each opens again on its own schedule.
+        assert!(restart_cooldown_elapsed(st_i64(&state, "restart_attempt_at"), t0 + 20));
+        assert!(unready_restart_due(&state, t0 + 120));
+    }
+
+    /// One-shot HTTP/1.1 responder on an ephemeral loopback port. Each test port is
+    /// probed exactly once, so accepting a single connection is enough.
+    async fn serve_once(status: &'static str, body: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            // Read the request head first: answering a client that has not finished
+            // writing gets the connection reset on some stacks, which would look
+            // like "not ready" for the wrong reason.
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        port
+    }
+
+    /// The exact signal that failed overnight is "process alive, `/ready` 503", and
+    /// no state file can reproduce it — so this is a real socket answering a real
+    /// HTTP request. `Some(true)` only for `"status":200`.
+    #[tokio::test]
+    async fn connector_ready_reads_the_ready_endpoint() {
+        let ready_port = serve_once("200 OK", r#"{"status":200,"readyConnections":1}"#).await;
+        let unready_port = serve_once("503 Service Unavailable", r#"{"status":503}"#).await;
+        let wrong_body_port = serve_once("200 OK", r#"{"readyConnections":1}"#).await;
+        // A port with nothing listening: bind one, take the port, drop the listener.
+        let closed_port = {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind a loopback port");
+            let p = l.local_addr().expect("local addr").port();
+            drop(l);
+            p
+        };
+
+        // Bounded twice: each probe has its own 1 s HTTP timeout, and this outer cap
+        // makes a hung accept fail the test instead of the whole suite.
+        let probes = async {
+            (
+                connector_ready(ready_port).await,
+                connector_ready(unready_port).await,
+                connector_ready(wrong_body_port).await,
+                connector_ready(closed_port).await,
+            )
+        };
+        let (ready, unready, wrong_body, closed) =
+            tokio::time::timeout(Duration::from_secs(15), probes)
+                .await
+                .expect("connector_ready must not hang");
+        assert_eq!(ready, Some(true), "200 with status:200 is ready");
+        assert_eq!(unready, Some(false), "503 is not ready");
+        assert_eq!(wrong_body, Some(false), "a 200 without status:200 is not ready");
+        assert_eq!(closed, Some(false), "a closed port is not ready");
+        assert_eq!(connector_ready(0).await, None, "no metrics port is unjudgeable");
     }
 }

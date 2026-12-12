@@ -1,0 +1,582 @@
+{
+    "note":  "Captured 2026-12-12 from https://pencarimovie.com/wp-json/pencarimovie-server/v1/stream-files?type=movie\u0026id=tt1396484 (client-side only; GET, no origin change). The title-keyed query for this film answers total:0 - a two-letter keyword is not searchable - so these are the rows only the ID query returns.",
+    "id":  "tt1396484",
+    "title":  "It",
+    "year":  "2017",
+    "origin":  {
+                   "endpoint":  "stream-files?type=movie\u0026id=tt1396484",
+                   "total":  142,
+                   "resolved_title":  "It",
+                   "resolved_year":  2017
+               },
+    "rows":  [
+                 {
+                     "title":  "It.2017.1080p.10bit.BluRay.x265.HEVC.Hindi.BD.DD.5.1.E.mkv",
+                     "caption":  "AgAD4B0AApp0kVQ  "
+                 },
+                 {
+                     "title":  "IT.2017.1080p.MALAY.HDTV.RAW.x264.DD2.0.alif.mkv",
+                     "caption":  "IT.2017.1080p.MALAY.HDTV.RAW.x264.DD2.0.alif.mkv (3.79 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.H265.ita.eng.AC3.5.1.sub.ita.Licdom.mkv",
+                     "caption":  "#AgADRhMAAoMnaVc\n#BuunVO\n@YesMoviesBot  "
+                 },
+                 {
+                     "title":  "IT.2017.1080p.AMZN.WEB.DL.x265.DD.5.1.640Kbps.Tel.Tam.Hin.mkv",
+                     "caption":  "IT.2017.1080p.AMZN.WEB.DL.x265.DD.5.1.640Kbps.Tel.Tam.Hin.mkv (3.45 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.UHD.BluRay.x264.DD.5.1.Pahe.mkv",
+                     "caption":  "AgADDRoAAhOt-VA  "
+                 },
+                 {
+                     "title":  "It.2017.Eng.Hin.1080p.DS4K.Bluray.x265.HEVC.10Bit.DDP.mkv",
+                     "caption":  "It.2017.Eng.Hin.1080p.DS4K.Bluray.x265.HEVC.10Bit.DDP.mkv (3.37 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.H265.ita.eng.AC3.5.1.sub.ita.Licdom.mkv",
+                     "caption":  "AgADRhMAAoMnaVc"
+                 },
+                 {
+                     "title":  "It.2017.1440p.2K.UHD.HDR10.Bluray.x265.10bit.HEVC.Org.AMZN.Hindi.mkv",
+                     "caption":  "It.2017.1440p.2K.UHD.HDR10.Bluray.x265.10bit.HEVC.Org.AMZN.Hindi.mkv (3.08 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.1440p.2K.UHD.HDR10.Bluray.x265.10bit.HEVC.Org.mkv",
+                     "caption":  "AgAD4AkAAsfviFc"
+                 },
+                 {
+                     "title":  "It.2017.1080p.HMAX.WEB.DL.DUAL.DDP5.1.Atmos.H.265.mkv",
+                     "caption":  "It.2017.1080p.HMAX.WEB.DL.DUAL.DDP5.1.Atmos.H.265.mkv (3.02 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.MULTi.DS4K.1080p.BDRip.E.AC3.5.1.10bit.HEVC.SP1EG3.mkv",
+                     "caption":  "It 2017 MULTi DS4K 1080p BDRip E AC3 5 1 10bit HEVC SP1EG3 mkv\n\nIt 2017 MULTi DS4K 1080p BDRip E-AC3 5.1 10bit HEVC - SP1EG3L\n\n🎬 1080p HEVC 10bit HDR | ⏳ 02:14:42\n🔊 Hindi, Tamil, Telugu\n💬 English\n━━━━━━━━━━━━━━\n🎭 Cinema Zone\n**@CINEMITHRAM** | **@PIROXBOTS**\n━━━━━━━━━━━━━━\n🤖 BOTS ➤ @PiroSearchBots\n\nforwarded from GET FILES @getfileshere1 [3468257692]  "
+                 },
+                 {
+                     "title":  "It.2017.REMASTERED.1080p.BluRay.x264.DD5.1.Pahe.in.mkv",
+                     "caption":  "It.2017.REMASTERED.1080p.BluRay.x264.DD5.1.Pahe.in.mkv (2.96 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "IT.2017.BluRay.1080p.x264.Tam.Tel.Hin.Eng.DD.5.1.224Kbps.2.mkv",
+                     "caption":  "🗂 File Name: IT_2017_BluRay_1080p_x264_Tam_+_Tel_+_Hin_+_Eng_DD+5_1_224Kbps_2.mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from Fdfssdd @fd00913 [3391810336]  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.UHD.BluRay.x265.DD.5.1.Pahe.mkv",
+                     "caption":  "AgADCxoAAhOt-VA"
+                 },
+                 {
+                     "title":  "It.2017.1080p.10bit.Bluray.x265.HEVC.Org.AMZN.Hindi.DDP.5.1.640Kbps.mkv",
+                     "caption":  "🎬 It.2017.1080p.10bit.Bluray.x265.HEVC.Org.AMZN.Hindi.DDP.5.1.640Kbps.mkv\n📦 2.88 GB ‎ ‎ ‎ ‎ ‎ ‎ ‎ \n\n▶️ Open Mini App  "
+                 },
+                 {
+                     "title":  "It.2017.Dual.Audio.Hindi.English.1080p.10bit.BluRay.ESubs.BollyFlix.mkv",
+                     "caption":  "AgADOAQAAlvlUEU"
+                 },
+                 {
+                     "title":  "It.2017.English.DS4K.1080p.BDRip.AC3.5.1.10bit.HEVC.SP1EG3.mkv",
+                     "caption":  "🗂 File Name: It 2017 English DS4K 1080p BDRip AC3 5.1 10bit HEVC - SP1EG3.mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from Fdfssdd @fd00913 [3391810336]  "
+                 },
+                 {
+                     "title":  "IT.2017.1080p.BluRay.Hindi.English.DD.5.1.x264.ESubs.BETA.mkv",
+                     "caption":  "IT.2017.1080p.BluRay.Hindi.English.DD.5.1.x264.ESubs-BETA.mkv\n\n🔊 Hindi English\n\nforwarded from Unknown [Unknown]  "
+                 },
+                 {
+                     "title":  "It.Chapter.One.2017.2160p.10bit.BluRay.HEVC.Org.A.mkv.zip.002",
+                     "caption":  "It 2017 2160p 10bit BluRay HEVC [Org AMZN (Tamil + Telugu + Hindi) DDP5.1 640kbps + English DDP7.1] EX 265 - Bunny FLASH.mkv.zip.002  "
+                 },
+                 {
+                     "title":  "It.Chapter.One.2017.2160p.10bit.BluRay.HEVC.Org.A.mkv.zip.003",
+                     "caption":  "It 2017 2160p 10bit BluRay HEVC [Org AMZN (Tamil + Telugu + Hindi) DDP5.1 640kbps + English DDP7.1] EX 265 - Bunny FLASH.mkv.zip.003  "
+                 },
+                 {
+                     "title":  "It.Chapter.One.2017.2160p.10bit.BluRay.HEVC.Org.A.mkv.zip.001",
+                     "caption":  "It 2017 2160p 10bit BluRay HEVC [Org AMZN (Tamil + Telugu + Hindi) DDP5.1 640kbps + English DDP7.1] EX 265 - Bunny FLASH.mkv.zip.001  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.x264.Esubs.Dual.Audio.Hindi.ORG.DD.2.0.English.mkv",
+                     "caption":  "It_2017_1080p_BluRay_x264_Esubs_Dual_Audio_Hindi_ORG_DD_2_0_–_English.mkv\n**It_2017_1080p_BluRay_x264_Esubs_Dual_Audio_Hindi_ORG_DD_2_0_–_English.mkv**\n\nMuST 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.10bit.BluRay.x265.HEVC.Hindi.BD.DD.5.1.E.mkv",
+                     "caption":  "It 2017 1080p 10bit BluRay x265 HEVC Hindi BD DD 5 1 E mkv\n\nIt 2017 1080p 10bit BluRay x265 HEVC Hindi BD DD 5.1 + English AAC 7.1 ESubs Godfather PSA\n\n🎬 1080p HEVC 10bit ⏳ 02:14:42\n🔊 English, Hindi\n💬 ESUB\n\n🍿 Latest Movies ➜ **@BATCHFLIXUNIVERSE**\n💬 Anime Group ➜ **Join Now**\n➠ New Uploads ➜ **@PIROXBOTS**\n\n🤖 Search Bots ➤ @PiroSearchBots\n⚠️ Auto-Deletes In 1 Minute!\n\nforwarded from GET FILES @getfileshere3 [3468710048]  "
+                 },
+                 {
+                     "title":  "It.2017.2017.1080p.AMZN.WEB.DL.DDP5.1.H.265.ExtraFli.mkv",
+                     "caption":  "It.2017.2017.1080p.AMZN.WEB.DL.DDP5.1.H.265.ExtraFli.mkv (2.69 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.Comes.2018.1080p.KT.mp4",
+                     "caption":  "AgAD6RcAAjCYAAFX"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.MalaySub.mp4",
+                     "caption":  "🎬 It.2017.1080p.BluRay.MalaySub.mp4\n📦 2.01 GB ‎ ‎ ‎ ‎ ‎ ‎ ‎ \n\n▶️ Open Mini App  "
+                 },
+                 {
+                     "title":  "It.2017.2017.1080p.AMZN.WEB.DL.DDP5.1.H.264.ExtraFli.mkv",
+                     "caption":  "It.2017.2017.1080p.AMZN.WEB.DL.DDP5.1.H.264.ExtraFli.mkv (2.56 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.Came.from.the.Desert.2018.1080p.WEBRip.6CH.H264.Incursi0.mkv",
+                     "caption":  "It.Came.from.the.Desert.2018.1080p.WEBRip.6CH.H264.Incursi0.mkv [1080p]\n\n#pencarimovie #sLsA22  "
+                 },
+                 {
+                     "title":  "It.Came.from.the.Desert.2018.1080p.WEBRip.6CH.H264.Incursi0.mkv",
+                     "caption":  "🗂 File Name: It Came from the Desert 2018 1080p WEBRip 6CH H264 Incursi0 mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from Files 5 @fils5455 [2527679533]  "
+                 },
+                 {
+                     "title":  "It.2017.1440p.BluRay.x265.HDR.DD5.1.Pahe.in.mkv",
+                     "caption":  "AgADoAkAAgXGYVU"
+                 },
+                 {
+                     "title":  "It.2017.Dub.Indo.1080p.mkv",
+                     "caption":  "It 2017 Dub Indo 1080p mkv  "
+                 },
+                 {
+                     "title":  "IT.2017.1080p.10bit.BluRay.8CH.x265.HEVC.PSA.mkv",
+                     "caption":  "IT.2017.1080p.10bit.BluRay.8CH.x265.HEVC.PSA.mkv (2.27 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.Came.from.the.Desert.2018.720p.WEBRip.6CH.H264.StreliziA.mkv",
+                     "caption":  "#AgADzRAAAutDkVU\n#t35rbt"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.x264.lubokvideo.mkv",
+                     "caption":  "It.2017.1080p.BluRay.x264-@lubokvideo\n\nMuxed Subtitle: Malay, English\n\n@lubokvideo2024\n\nforwarded from Lubok Video V4 2336927173  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.MalaySub.ceritasarikatamelayu.mp4",
+                     "caption":  "It.2017.1080p.BluRay.MalaySub.ceritasarikatamelayu.mp4 (2.01 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.MalaySub.mp4",
+                     "caption":  "It 2017 1080p BluRay MalaySubGenre Horror Mystery@moviehuntermy  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.MAX.WEB.DL.DUAL.DDP5.1.Atmos.H.264.part001.mkv",
+                     "caption":  "AgADpwUAAj7f0Uc"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.x265.HEVC.6CH.MRN.mkv",
+                     "caption":  "AgADpQYAApLZwFQ"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.x264.YTS.AG.part001.mp4",
+                     "caption":  "AgADtRIAAmonyVM"
+                 },
+                 {
+                     "title":  "It.Chapter.One.2017.2160p.10bit.BluRay.HEVC.Org.A.mkv.zip.004",
+                     "caption":  "It 2017 2160p 10bit BluRay HEVC [Org AMZN (Tamil + Telugu + Hindi) DDP5.1 640kbps + English DDP7.1] EX 265 - Bunny FLASH.mkv.zip.004  "
+                 },
+                 {
+                     "title":  "It.2017.720p.10bit.Bluray.x265.HEVC.Org.AMZN.Hindi.DDP.5.1.640Kbps.mkv",
+                     "caption":  "AgAD4wwAAhESkVM"
+                 },
+                 {
+                     "title":  "It.2017.1080p.MAX.WEB.DL.DUAL.DDP5.1.Atmos.H.264.part002.mkv",
+                     "caption":  "AgADdAUAAj7f2Uc"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.AV1.Opus.5.1.981.mkv",
+                     "caption":  "AgAD1xAAAuQooFI"
+                 },
+                 {
+                     "title":  "IT.2017.1080p.BrRip.6CH.x265.HEVC.PSA.mkv",
+                     "caption":  "AgADnwIAAn-ASUU"
+                 },
+                 {
+                     "title":  "It.Comes.at.Night.2017.indo.sub.mp4",
+                     "caption":  "AgADDQMAAmfbkVc"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BRRip.mkv",
+                     "caption":  "AgADNAQAAiM5wVE  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.AV1.981.mkv",
+                     "caption":  "AgAD2gYAAgXN2EU  "
+                 },
+                 {
+                     "title":  "IT.2017.noext",
+                     "caption":  "IT (2017)\n\n(Horor thriller)\nwatermark HBO \n\nFilm Barat  "
+                 },
+                 {
+                     "title":  "MCU.It.Comes.at.Night.2017.720p.PLEX.WEB.DL.AAC.2.0.H.264.mkv",
+                     "caption":  "🗂 File Name: [MCU] It Comes at Night 2017 720p PLEX WEB DL AAC 2 0 H 264  mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from New Public 4 @cbpublic4 [2635680665]  "
+                 },
+                 {
+                     "title":  "It.Chapter.One.2017.malay.sub.mp4",
+                     "caption":  "b2b-A #11cb7a  "
+                 },
+                 {
+                     "title":  "It.Comes.At.Night.2017.1080p.Blu.Ray.x264.1.4GB.mp4.mp4",
+                     "caption":  "It.Comes.At.Night.2017.1080p.Blu.Ray.x264.1.4GB.mp4.mp4 [1080p]\n\n#pencarimovie #iMeM8O  "
+                 },
+                 {
+                     "title":  "It.2017.TAMIL.1080p.10bit.BRRip.x265.HEVC.THH.mkv",
+                     "caption":  "AgADeA0AAnNooVE"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.Hollywood.Movie.ORG.Hindi.or.English.x264.ESubs.mkv",
+                     "caption":  "It_2017_720p_BluRay_Hollywood_Movie_ORG_Hindi_or_English_x264_ESubs.mkv\n**It_2017_720p_BluRay_Hollywood_Movie_ORG_Hindi_or_English_x264_ESubs.mkv**\n\nProvided by 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.x264.Malay.HardSub.mkv",
+                     "caption":  "AgADDwADnXzpVQ"
+                 },
+                 {
+                     "title":  "IT.2017.720p.STD.MALAY.HDTV.RAW.x264.AAC.ExpectHD.mkv",
+                     "caption":  "AgAD5wQAAkrCKVQ"
+                 },
+                 {
+                     "title":  "IT.2017.mp4",
+                     "caption":  "AgADdQIAAgmQOVY"
+                 },
+                 {
+                     "title":  "IT.Chapter.One.2017.Malay.Hardsub",
+                     "caption":  "#AgADDQAEIuFV\n#XYJozv  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.ESubs.Dual.Audio.Hindi.ORG.English.mkv",
+                     "caption":  "It 2017 720p BluRay x264 ESubs Dual Audio Hindi ORG English.mkv\n**It 2017 720p BluRay x264 ESubs Dual Audio Hindi ORG English.mkv**\n\nMuST 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "It.2017.720p.UHD.BluRay.x264.Pahe.mkv",
+                     "caption":  "AgADfykAAjrU-VA  "
+                 },
+                 {
+                     "title":  "It.2017.Bluray.mp4",
+                     "caption":  "reuploaded from -1002442402994\nStatus: Protected  "
+                 },
+                 {
+                     "title":  "IT.2017.1080p.HC.HDRip.x264.mkv",
+                     "caption":  "AgADFQADRGsJVw"
+                 },
+                 {
+                     "title":  "It.2017.BluRay.Dual.Audio.Hindi.5.1.English.720p.x26.mkv",
+                     "caption":  ""
+                 },
+                 {
+                     "title":  "It.2017.BluRay.Dual.Audio.Hindi.5.1.English.720p.x264.AA.mkv",
+                     "caption":  "AgAD3xAAAh-3iVI"
+                 },
+                 {
+                     "title":  "It.2017.BluRay.Dual.Audio.Hindi.5.1.English.720p.x264.AAC.ESub.mkv",
+                     "caption":  "AgADQgMAAvggkEc"
+                 },
+                 {
+                     "title":  "IT.2017.BBRip.720p.Hardsub.Malay.mp4",
+                     "caption":  "AgADXQADI4iQVQ"
+                 },
+                 {
+                     "title":  "IT.2017.BRRip.MultiAudio.1.2GB.264.ESub.mkv",
+                     "caption":  "IT 2017 BRRip MultiAudio 1 2GB×264 ESub mkv\n\n🗂 IT [2017]BRRip.MultiAudio.1.2GB×264.ESub.mkv\n\n🗂 IT [2017]BRRip.MultiAudio.1.2GB×264.ESub.mkv\n\n✅ For More @piroxbots\n\n➠ Latest Uploads ➜ **@BLASTER_HUB**\n💬 Movie Group ➜ **Join Now**\n➠ More Updates ➜ **@PIROXBOTS**\n\n🤖 BOTS ➤ @PiroSearchBots\n⚠️ Auto-Deletes In 1 Minute!\n\nforwarded from GET FILES @getfileshere1 [3468257692]  "
+                 },
+                 {
+                     "title":  "IT.CHAPTER.ONE.2017.720p.BDRip.Tamil.Hindi.English.mkv",
+                     "caption":  "🗂 File Name: IT CHAPTER ONE  (2017) 720p BDRip [Tamil  Hindi   English] mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from Files 5 @fils5455 [2527679533]  "
+                 },
+                 {
+                     "title":  "IT.2017.Hindi.Horror.movies.mkv",
+                     "caption":  "IT (2017) Hindi Horror movies.mkv\n**IT (2017) Hindi Horror movies.mkv**\n\nMuST 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "IT.2017.BluRay.720p.mp4",
+                     "caption":  "AgADli0AAnj0AUk"
+                 },
+                 {
+                     "title":  "It.2017.mp4",
+                     "caption":  "AgADOgIAAqKpAAFU"
+                 },
+                 {
+                     "title":  "It.2017.720p.BRRip.1.25GB.MkvCage.RickyChannel.mkv",
+                     "caption":  "AgADbQADMIq4VQ"
+                 },
+                 {
+                     "title":  "It.2017.720p.BRRip.x264.iMediaShare.mkv",
+                     "caption":  "AgAD-QIAAjir2FE"
+                 },
+                 {
+                     "title":  "It.2017.720p.Hin.Eng.BluRay.mkv",
+                     "caption":  "It (2017) 720p [Hin+Eng] BluRay.mkv\n[It (2017) 720p [Hin+Eng] BluRay.mkv](https://t.me/+iNFmaXSuWBUwZGVl)\n\nMuST 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "It.2017.Dual.Audio.Hindi.English.720p.BluRay.ESu.mkv",
+                     "caption":  "It.2017.Dual.Audio.Hindi.English.720p.BluRay.ESu.mkv"
+                 },
+                 {
+                     "title":  "IT.2017.720p.Hindi.English.moviesverse.NeT.mkv",
+                     "caption":  "AgADzQkAAnkXiVU"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.Dual.Audio.Hindi.5.1.English.5.1.ESubs.mkv",
+                     "caption":  "AgADYQsAArbJoUU"
+                 },
+                 {
+                     "title":  "IT.2017.720p.Hindi.English.Vegamovies.NL.mkv",
+                     "caption":  "AgADzQYAAoBrsFc"
+                 },
+                 {
+                     "title":  "It.Comes.2018.720p.BluRay.x264.lubokvideo.mp4",
+                     "caption":  "AgADzQADwONIVw"
+                 },
+                 {
+                     "title":  "It.2017.HDTV.1080p.Malay.Dubbed.mp4",
+                     "caption":  "It (2017) HDTV 1080p Malay Dubbed\nCredit original by uploud\n\nforwarded from Prince Tengku @PrinceZarcl00 [5475589027]  "
+                 },
+                 {
+                     "title":  "It.2017.HDTV.1080p.Malay.Dubbed.mp4",
+                     "caption":  "AgADcAADoikhRQ"
+                 },
+                 {
+                     "title":  "IT.2017.720p.10bit.BluRay.6CH.x265.HEVC.PSA.mkv",
+                     "caption":  "AgADxQMAApSXSUU"
+                 },
+                 {
+                     "title":  "It.Comes.2018.JAPANESE.720p.BluRay.ENG.HC.N3Sø.mp4",
+                     "caption":  "AgADIAcAAlk5cUs"
+                 },
+                 {
+                     "title":  "It.Comes.2018.720p.KT.mp4",
+                     "caption":  "AgAD5hcAAjCYAAFX"
+                 },
+                 {
+                     "title":  "IT.2017.720p.BluRay.Hindi.English.DD.5.1.x264.ESubs.BETA.mkv",
+                     "caption":  "IT.2017.720p.BluRay.Hindi.English.DD.5.1.x264.ESubs-BETA.mkv\n\n🔊 Hindi English\n\nforwarded from Unknown [Unknown]  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.Hindi.English.Hollywood.WebHub.mkv",
+                     "caption":  ""
+                 },
+                 {
+                     "title":  "IT.2017.1080p.HC.HDRip.x264.mkv",
+                     "caption":  "AgADJAADl0-5Vw"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.MalaySub.ceritasarikatamelayu.mp4",
+                     "caption":  "It.2017.720p.BluRay.MalaySub.ceritasarikatamelayu.mp4 (1.07 GB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.MalaySub.mp4",
+                     "caption":  "handoff #1c2f9f  "
+                 },
+                 {
+                     "title":  "IT.2017.720p.mp4",
+                     "caption":  "AgADOQsAAgtOuFI"
+                 },
+                 {
+                     "title":  "It.2017.mp4",
+                     "caption":  "It (2017)\nHorror\nMalay Hardsub\n@lepakmoviezchannel\n@lepakmoviez\nreuploaded from -1001776881884\nStatus: Protected  "
+                 },
+                 {
+                     "title":  "It.2017.malaysub.mp4",
+                     "caption":  "It.2017.MalaySub sub malay subs malay submalay malay sub.mp4  "
+                 },
+                 {
+                     "title":  "IT.2017.720p.HC.HDRip.2CH.x265.HEVC.PSA.mkv",
+                     "caption":  "AgADnQIAAn-ASUU"
+                 },
+                 {
+                     "title":  "IT.2017.HC.HDRip720px264.KT.mp4",
+                     "caption":  "AgADGgAD5PnZVg"
+                 },
+                 {
+                     "title":  "It.Comes.2018.720p.BluRay.x264.Pahe.in.mkv",
+                     "caption":  "It.Comes.2018.720p.BluRay.x264.Pahe.in.mkv [720p]\n\n#pencarimovie #dyzXUK  "
+                 },
+                 {
+                     "title":  "It.Was.Fifty.Years.Ago.Today.Sgt.Pepper.And.Beyond.2017.720p.BluRay.mp4",
+                     "caption":  "AgAD9wcAAiBpUFE"
+                 },
+                 {
+                     "title":  "IT.2017.720p.HC.HDRip.V2.MkvCage.RickyChannel.mkv",
+                     "caption":  "AgADCQADqcGpVw"
+                 },
+                 {
+                     "title":  "IT.2017.720.HC.HDRip.x264.iMediaShare.mkv",
+                     "caption":  "AgADQAMAAnOyqFM"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BluRay.Opus.7.1.AV1.MAKEiNE4U.mkv",
+                     "caption":  "It.2017.1080p.BluRay.Opus.7.1.AV1-MAKEiNE4U.mkv\n\n#MSM32Bot #MSMbot #PIKA  "
+                 },
+                 {
+                     "title":  "IT.2017.720p.HDRip.MkvCage.RickyChannel.mkv",
+                     "caption":  "AgADNAADP2FoVQ"
+                 },
+                 {
+                     "title":  "IT.2017.720p.HDRip.x264.iMediaShare.mkv",
+                     "caption":  "AgADPAIAAi8_iFE"
+                 },
+                 {
+                     "title":  "IT.2017.720p.HDRip.MkvCage.CeritaSarikataMelayu.mkv",
+                     "caption":  "AgADHgADBSp4VQ"
+                 },
+                 {
+                     "title":  "It.s.The.Moment.Yang.Arif.2016.mp4",
+                     "caption":  "AgADMwADFtNYVA"
+                 },
+                 {
+                     "title":  "IT.2017.720p.HC.HDRip.x264.iMediaShare.mkv",
+                     "caption":  "AgADQwADMYugVg"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.mp4",
+                     "caption":  "AgAD9gMAAhahGVU"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.YTS.AG.mp4",
+                     "caption":  "It.2017.720p.BluRay.x264.YTS.AG.mp4 (997.55 MB)\n\n𝘚𝘱𝘰𝘯𝘴𝘰𝘳 𝘢𝘥𝘴\n📌𝘝𝘦𝘳𝘪𝘧𝘺𝘉𝘰𝘵\n.  "
+                 },
+                 {
+                     "title":  "It.2017.720p.IntermediaTM.BluRay.x264.YTS.AG.mp4",
+                     "caption":  "#AgADDQMAAmDkKVI\n#2g6aaG  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.lubokvideo.mkv",
+                     "caption":  "It.2017.720p.BluRay.x264.lubokvideo.mkv"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.lubokvideo.mkv",
+                     "caption":  "It.2017.720p.BluRay.x264-@lubokvideo\n\nMuxed Subtitle: Malay, English\n\n@lubokvideo2024\n\nforwarded from Lubok Video V4 2336927173  "
+                 },
+                 {
+                     "title":  "It.2017.Telegram.movies.mkv",
+                     "caption":  "AgAD2QIAAkYvsVI"
+                 },
+                 {
+                     "title":  "IT.2017.mp4",
+                     "caption":  "AgADNQEAAjNXUVc"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.YTS.AG.mp4",
+                     "caption":  "AgADsgQAAmssCEk"
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.MALAY.HC.mp4",
+                     "caption":  "AgADMAoAAjR7yFI"
+                 },
+                 {
+                     "title":  "It.Came.from.the.Desert.2017.BluRay.720p.Hindi.English.A.mkv",
+                     "caption":  "🗂 File Name: It Came from the Desert 2017 BluRay 720p Hindi English A mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from Files 5 @fils5455 [2527679533]  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x264.lubokvideo.mkv",
+                     "caption":  "AgADLAADYELAVQ"
+                 },
+                 {
+                     "title":  "It.2017.720p.BRRip.mkv",
+                     "caption":  "AgADrgMAAiM5wVE"
+                 },
+                 {
+                     "title":  "IT.2017.720p.BrRip.2CH.x265.HEVC.PSA.mkv",
+                     "caption":  "AgADnAIAAn-ASUU"
+                 },
+                 {
+                     "title":  "It.2017.720p.BRRip.HEVC.MkvCage.CeritaSarikataMelayu.mkv",
+                     "caption":  "AgADWQADuXfhVQ"
+                 },
+                 {
+                     "title":  "It.2017.720p.BRRip.x265.iMediaShare.mkv",
+                     "caption":  "AgAD-wIAAjir2FE"
+                 },
+                 {
+                     "title":  "It.2017.1080p.BRRip.x265.RickyChannel.mkv",
+                     "caption":  ""
+                 },
+                 {
+                     "title":  "IT.2017.1080p.BRRip.x265.HEVC.FILTER.mkv",
+                     "caption":  "IT 2017 1080p BRRip x265 HEVC FILTER mkv\n\nNone\n\n Latest Content  **BLASTER_HUBZ**\n Exclusive Group —   **BLASTER HUB  V1**\n Latest Uploads  **PIROXBOTS**\n\n BOTS  PiroSearchBots\n️ Auto-Deletes In 1 Minute!\n[KP] from getfileshere5 3234347685  "
+                 },
+                 {
+                     "title":  "It.2017.720p.UHD.BluRay.x265.10Bit.Pahe.mkv",
+                     "caption":  "🗂 File Name: It.2017.720p.UHD.BluRay.x265.10Bit-Pahe.mkv\n    \n⚜️ Join @Cinema_Beacon_Grouppp\n⚜️ Join @Maeve_Bot_Updates\n\n⚠️   𝘍𝘪𝘭𝘦𝘴 𝘸𝘪𝘭𝘭 𝘣𝘦 𝘥𝘦𝘭𝘦𝘵𝘦𝘥 𝘪𝘯 𝟬𝟮 𝘮𝘪𝘯𝘶𝘵𝘦𝘴. 𝘐𝘧 𝘺𝘰𝘶 𝘸𝘢𝘯𝘵 𝘵𝘰 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥 𝘵𝘩𝘪𝘴 𝘧𝘪𝘭𝘦, 𝘬𝘪𝘯𝘥𝘭𝘺 𝘧𝘰𝘳𝘸𝘢𝘳𝘥 𝘪𝘵 𝘵𝘰 𝘢𝘯𝘺 𝘤𝘩𝘢𝘵 (𝘴𝘢𝘷𝘦𝘥) 𝘢𝘯𝘥 𝘴𝘵𝘢𝘳𝘵 𝘵𝘩𝘦 𝘥𝘰𝘸𝘯𝘭𝘰𝘢𝘥...\n\nforwarded from New Public 4 @cbpublic4 [2635680665]  "
+                 },
+                 {
+                     "title":  "It.Comes.at.Night.2017.720p.BRRip.850MB.MkvCage.mkv",
+                     "caption":  "AgADCgAD1cdYVQ"
+                 },
+                 {
+                     "title":  "It.Comes.at.Night.2017.720p.BRRip.iMediaShare.mkv",
+                     "caption":  "AgADJgMAAprrUFE"
+                 },
+                 {
+                     "title":  "It.Comes.At.Night.2017.720p.Blu.Ray.x264",
+                     "caption":  "It Comes At Night 2017 720p Blu Ray x264 850MB mkv\n\nIt Comes At Night [2017] 720p Blu-Ray x264 850MB\n\n🎥 Latest Content ➜ **@BLASTER_HUBZ**\n💎 Exclusive Group — Join Us ➜ **BLASTER HUB | V1**\n➠ Latest Uploads ➜ **@PIROXBOTS**\n\n🤖 BOTS ➤ @PiroSearchBots\n⚠️ Auto-Deletes In 1 Minute!\n\nforwarded from GET FILES @getfileshere5 [3234347685]  "
+                 },
+                 {
+                     "title":  "IT.2017.720p.WEBRip.2CH.x265.HEVC.PSA.mkv",
+                     "caption":  "IT.2017.720p.WEBRip.2CH.x265.HEVC-PSA.mkv\nIT 2017 720p WEBRip 2CH x265 HEVC PSA mkv\n\nIT 2017 720p WEBRip 2CH x265 HEVC PSA mkv\n━━━━━━━━━━━━━━\n🎨 Media Gallery\n**@BLASTER_HUBZ** | **@PIROXBOTS**\n━━━━━━━━━━━━━━\n🤖 BOTS ➤ @PiroSearchBots\nforwarded from -1003468257692  "
+                 },
+                 {
+                     "title":  "It.Will.Be.Chaos.2018.720p.Web.intermedia.mp4",
+                     "caption":  "AgADWAYAAvU6-VI"
+                 },
+                 {
+                     "title":  "It.Will.Be.Chaos.2018.720p.WEBRip.x264.YTS.LT.mp4",
+                     "caption":  "It Will be Chaos\n\n#pencarimovie #O0yzRL  "
+                 },
+                 {
+                     "title":  "It.Comes.at.Night.2017.SeriesMoviesPlus.mp4",
+                     "caption":  "AgADzxkAArH9sFA"
+                 },
+                 {
+                     "title":  "It.Stains.the.Sands.Red.2016.720p.BluRay.BrabusGilers.mp4",
+                     "caption":  "AgADugoAAkwicVE"
+                 },
+                 {
+                     "title":  "It.Stains.The.Sands.Red.2016.720p.BluRay.x264.YTS.AM.mp4",
+                     "caption":  "It Stains the Sands Red\n\n#pencarimovie #EkfLFf  "
+                 },
+                 {
+                     "title":  "It.2017.TAMIL.720p.BRRip.x265.HEVC.THH.mkv",
+                     "caption":  "🎬 It.2017.TAMIL.720p.BRRip.x265.HEVC.THH.mkv\n📦 786.89 MB ‎ ‎ ‎ ‎ ‎ ‎ ‎ \n\n▶️ Open Mini App  "
+                 },
+                 {
+                     "title":  "It.2017.720p.BluRay.x265.HEVC.Pahe.in.mkv",
+                     "caption":  "AgAD_g4AAvVl4VM"
+                 },
+                 {
+                     "title":  "It.Came.From.The.Desert.2017.720p.BluRay.x264.lubokvideo.mp4",
+                     "caption":  "It.Came.From.The.Desert.2017.720p.BluRay.x264.lubokvideo.mp4 [720p]\n\n#pencarimovie #ZEwXBc  "
+                 },
+                 {
+                     "title":  "It.2017.720p.HEVC.BluRay.x265.ESubs.Dual.Audio.Hindi.ORG.English.mkv",
+                     "caption":  "It_2017_720p_HEVC_BluRay_x265_ESubs_Dual_Audio_Hindi_ORG_English.mkv\n**It_2017_720p_HEVC_BluRay_x265_ESubs_Dual_Audio_Hindi_ORG_English.mkv**\n\nMuST 𝖩𝗈𝗂𝗇➥ - **ARM KOREAN DRAMA**\nforwarded from FireFlix-DB20 [3733021329]  "
+                 },
+                 {
+                     "title":  "It.s.Only.the.End.of.the.World.2016.mp4",
+                     "caption":  "AgADBQADWv0wVQ"
+                 },
+                 {
+                     "title":  "It.Comes.At.Night.2017.720p.WEB.DL.x264.iMediaShare.mkv",
+                     "caption":  "AgAD8wADRYpAVQ"
+                 },
+                 {
+                     "title":  "It.Watches.2016.720p.WEB.DL.iMediaShare.mkv",
+                     "caption":  "AgADG1MAApV2FAo"
+                 },
+                 {
+                     "title":  "it.happened.one.valentines.2017.phonofilm.mkv",
+                     "caption":  "AgADPQcAAsGxmFA"
+                 },
+                 {
+                     "title":  "It.Will.be.Chaos.2018.720p.WEB.DL.x264.RickyChristanto.mkv",
+                     "caption":  "AgADLgADdRZgVQ"
+                 },
+                 {
+                     "title":  "It.Will.be.Chaos.2018.720p.IntermediaTM.mkv",
+                     "caption":  "#AgADMAADmMWZRQ\n#BF5nH4  "
+                 },
+                 {
+                     "title":  "IT.2017.Blueray.Hin.Eng.720p.HEVC.HindiLatestMoviezz.mkv.mkv",
+                     "caption":  "AgADKQQAAmmLcUs"
+                 },
+                 {
+                     "title":  "It.Stains.the.Sands.Red.2016.720p.BluRay.x264.lubokvideo.mkv",
+                     "caption":  "AgADEwADRFBRVg"
+                 }
+             ]
+}

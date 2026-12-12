@@ -2098,6 +2098,17 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
 
+    // The tunnel now keeps itself alive: the supervisor revives a dead
+    // cloudflared and republishes a quick tunnel's URL without waiting for a
+    // dashboard poll (audit gaps G1/G2 — `auto_restart` was only ever reachable
+    // from `GET /api/tunnel/status`). It resumes only a state that says
+    // `enabled`; a leftover `token.txt` is not a request to serve.
+    //
+    // Detached, and spawned AFTER the bind: a second copy that found the port
+    // taken exits into the browser above, and must never own a connector of its
+    // own while the real instance is running.
+    tokio::spawn(tunnel::supervise(port));
+
     log::stderr_log(
         "PencariMovie Server listening",
         Some(&serde_json::json!({

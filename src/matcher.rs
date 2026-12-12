@@ -1405,6 +1405,53 @@ pub fn year_keep_mask(tiers: &[YearTier]) -> Vec<bool> {
         .collect()
 }
 
+/// The `N` of a `Part N` the REQUESTED title itself carries
+/// (`The Hunger Games: Mockingjay - Part 1` → `Some(1)`).
+///
+/// `Part` without a number is title text too, but it does not say WHICH part,
+/// so it cannot make a file's marker title text (see [`strip_split_parts()`]).
+fn named_part_number(target_lower: &str) -> Option<u32> {
+    let g = groups("(?i)\\bpart\\s*0*(\\d{1,4})\\b", target_lower)?;
+    g[1].parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Remove `part N` split markers from a file name, KEEPING the marker the
+/// requested title names.
+///
+/// The strip exists because `Movie.2024.Part.2.1080p.mkv` is how a split
+/// release is named and the marker is not part of the title. It must NOT run
+/// when the title itself ends in `Part N`: there the marker is the film's own
+/// name, and deleting it deletes the discriminator —
+/// `The.Hunger.Games.Mockingjay.Part.1.2014.1080p…` reduced to `the hunger
+/// games mockingjay` while the request said `… part 1`, so `pm:post:19977`
+/// matched 1 of 103 rows (and that one by accident) instead of ~100.
+///
+/// A ZERO-PADDED marker (`part001`) is still always stripped: that is the
+/// mechanical volume form (`…HDR10.001`), never a title, and
+/// [`group_split_parts()`] keeps owning it.
+fn strip_split_parts(name: &str, named: Option<u32>) -> String {
+    const RE: &str = "(?i)[._\\s-]part[._\\s-]*0*(\\d{1,4})";
+    let Some(named) = named else {
+        return replace_all(RE, name, "");
+    };
+    let re = rx(RE);
+    let mut out = String::with_capacity(name.len());
+    let mut last = 0usize;
+    for caps in re.captures_iter(name).flatten() {
+        let Some(whole) = caps.get(0) else { continue };
+        out.push_str(name.get(last..whole.start()).unwrap_or(""));
+        let num = caps.get(1).and_then(|g| g.as_str().parse::<u32>().ok());
+        let mechanical = has("(?i)part[._\\s-]*0\\d", whole.as_str());
+        if num == Some(named) && !mechanical {
+            // The part the title names, in its unpadded title form: keep it.
+            out.push_str(whole.as_str());
+        }
+        last = whole.end();
+    }
+    out.push_str(name.get(last..).unwrap_or(""));
+    out
+}
+
 /// Port of `fd_movie_file_matches_title()` (backend.php:8896).
 ///
 /// Rule order is load-bearing: the year guard runs FIRST, then the strict
@@ -1467,6 +1514,11 @@ pub fn movie_file_matches_title(
     }
 
     // 2b. Caption release-title check.
+    //
+    // `named_part` is the part the REQUESTED title names, if any. Both strip
+    // sites below (the caption's name and the file name) must leave that marker
+    // in place: see [`strip_split_parts()`].
+    let named_part = named_part_number(&target_lower);
     if !file_caption.is_empty() {
         let caption = file_caption.replace('\r', "\n");
         let first_line = caption.lines().next().unwrap_or("").trim().to_string();
@@ -1474,12 +1526,8 @@ pub fn movie_file_matches_title(
             || has("\\b(19\\d{2}|20\\d{2})\\b", &first_line)
         {
             let cap_clean = clean_media_title(&first_line);
-            let mut cap_clean_norm = norm_words(&cap_clean);
-            cap_clean_norm = replace_all(
-                "(?i)[._\\s-]part[._\\s-]*0*\\d{1,4}",
-                &cap_clean_norm,
-                "",
-            );
+            let cap_clean_norm = norm_words(&cap_clean);
+            let cap_clean_norm = strip_split_parts(&cap_clean_norm, named_part);
             let mut base_cap = replace_all(RELEASE_TAGS, &cap_clean_norm, "");
             if !sy.is_empty() {
                 base_cap = replace_all(&format!("\\b{}\\b.*", escape(sy)), &base_cap, "");
@@ -1523,11 +1571,7 @@ pub fn movie_file_matches_title(
     let f_clean_norm = norm_words(&f_clean);
 
     // 4/5. Strip split parts, release tags, year and editions.
-    let mut f_without_split = replace_all(
-        "(?i)[._\\s-]part[._\\s-]*0*\\d{1,4}",
-        &f_clean_norm,
-        "",
-    );
+    let mut f_without_split = strip_split_parts(&f_clean_norm, named_part);
     f_without_split = replace_all(
         "(?i)\\.(?:mp4|mkv|avi|mov|ts|flv|wmv)\\.0*\\d{1,4}$",
         &f_without_split,
@@ -1793,6 +1837,27 @@ fn media_zip_volume(name: &str) -> bool {
     )
 }
 
+/// The sibling count of a `Part N [of|/] M` marker, or 0 when `M` cannot be a
+/// count.
+///
+/// `RE_PART`'s second group is optional and needs no `of`, so
+/// `The.Hunger.Games.Mockingjay.Part.1.2014.1080p…` parses as **"part 1 of
+/// 2014"**: `total_parts = 2014` made every row of a `Part N` film look like a
+/// real split (`total_parts > 1`) whose sibling set is incomplete
+/// (`total_parts != sibling_parts`), i.e. `split_orphan`, and
+/// `apply_stream_filters()` drops orphans even with `exclude_part_title` off.
+/// Measured 2026-12-12: 78 of the 79 rows of `pm:post:19977` were flagged that
+/// way, so the matcher fix alone still answered "Streams Filtered Out".
+///
+/// A genuine split is a handful of files — `joinable_groups()` refuses more than
+/// 32 — so a 4-digit "total" is a release year, not a count.
+fn plausible_total_parts(raw: &str) -> i32 {
+    match raw.parse::<i32>() {
+        Ok(n) if (1..=99).contains(&n) => n,
+        _ => 0,
+    }
+}
+
 /// Port of `fd_extract_split_part_info()` (backend.php:8144).
 pub fn extract_split_part_info(filename: &str, caption: &str) -> SplitPartInfo {
     let f = filename.trim();
@@ -1821,7 +1886,7 @@ pub fn extract_split_part_info(filename: &str, caption: &str) -> SplitPartInfo {
     if let Some(g) = groups(RE_PART, f) {
         part_num = g[1].parse().unwrap_or(0);
         if !g[2].is_empty() {
-            total_parts = g[2].parse().unwrap_or(0);
+            total_parts = plausible_total_parts(&g[2]);
         }
         matched = true;
         style = 1;
@@ -1889,7 +1954,7 @@ pub fn extract_split_part_info(filename: &str, caption: &str) -> SplitPartInfo {
             part_num
         );
         if let Some(g) = groups(&pattern, cap) {
-            total_parts = g[1].parse().unwrap_or(0);
+            total_parts = plausible_total_parts(&g[1]);
         }
     }
 
@@ -1907,7 +1972,7 @@ pub fn extract_split_part_info(filename: &str, caption: &str) -> SplitPartInfo {
             if n > 0 {
                 part_num = n;
                 if !g[2].is_empty() {
-                    total_parts = g[2].parse().unwrap_or(0);
+                    total_parts = plausible_total_parts(&g[2]);
                 }
                 matched = true;
                 // Group by the FILE name, never by the caption: the eight
@@ -4521,5 +4586,353 @@ mod tests {
             !kept.iter().any(|(i, _)| *i == orphan),
             "the orphan row must not be kept just because the default config is permissive"
         );
+    }
+
+    /* a title that NAMES its part must accept files carrying that part -------- */
+
+    /// `pm:post:19977` / `pm:post:19978` — *The Hunger Games: Mockingjay, Part
+    /// 1* / *Part 2*. The route feeds `post-files` rows to
+    /// [`movie_file_matches_title()`] with the post's decorated title
+    /// (`The Hunger Games: Mockingjay - Part 1 2014 • Movie`) and the year
+    /// `post_year()` derives from that title (`2014`, since `get-post` carries no
+    /// `year` key). The matcher accepted 1 of the 103 rows: it stripped `part 1`
+    /// from every FILE name as a split-part suffix, so
+    /// `The.Hunger.Games.Mockingjay.Part.1.2014.1080p…` reduced to `the hunger
+    /// games mockingjay` while the request title still said `… part 1`. The one
+    /// survivor (`…Mockingjay.Part.mp4`, matched by the year-in-caption + word
+    /// sequence path) carries no source tag, so the user's
+    /// `qualities.unknown = false` filter then hid it and the route answered
+    /// "1 stream(s) found … hidden by your active filters: quality off:
+    /// unknown" instead of a list.
+    ///
+    /// The fixture is the origin's OWN answer for the title (`stream-files`,
+    /// 79 rows — the oracle for what the matcher must accept) plus the two
+    /// posts' `post-files` sets, captured 2026-12-12 so the test needs no
+    /// network and no WordPress file.
+    #[test]
+    fn a_title_that_names_part_n_accepts_files_carrying_that_part() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/stream_part_titles.json"))
+                .expect("fixture");
+        let source = &fixture["stream_files"];
+        let title = source["title"].as_str().unwrap();
+        let year = source["year"].as_str().unwrap();
+        let rows = source["rows"].as_array().unwrap();
+        let matched: Vec<&str> = rows
+            .iter()
+            .filter(|r| {
+                movie_file_matches_title(
+                    r["title"].as_str().unwrap(),
+                    title,
+                    year,
+                    r["caption"].as_str().unwrap_or(""),
+                    "",
+                )
+            })
+            .map(|r| r["title"].as_str().unwrap())
+            .collect();
+        let rejected: Vec<&str> = rows
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .filter(|t| !matched.contains(t))
+            .collect();
+        // The ONLY rows still rejected, and neither reason is the part marker:
+        //
+        // 1. `720p.` / `360p.` / `480p.` BEFORE the title. `RELEASE_TAGS` is a
+        //    `(?:…|480p|…)\b.*` truncator, so a leading quality token reduces the
+        //    whole name to "" and every comparison is skipped. Pre-existing (the
+        //    same name without the prefix matches), in the PHP and Kotlin twins
+        //    too, and a separate rule from this one.
+        // 2. `…Loklok.Watch.HD.movies.online` — a host tag after the part; the
+        //    same `\bhd\b` truncator stops at `HD`, leaving `… part 1 loklok
+        //    watch`. Also pre-existing.
+        //
+        // Pinned here so a future change cannot widen the Part-N rule into
+        // "accept anything that starts with the title".
+        const KNOWN_GAPS: [&str; 5] = [
+            "The.Hunger.Games.Mockingjay.Part.1.Loklok.Watch.HD.movies.online.mp4",
+            "720p.The.Hunger.Games.Mockingjay.Part.1.2014.BluRay.mel.mp4",
+            "360p.The.Hunger.Games.Mockingjay.Part.1.2014.BluRay.mel.mp4",
+            "480p.The.Hunger.Games.Mockingjay.Part.1.2014.BluRay.mel.mp4",
+            "360p.The.Hunger.Games.Mockingjay.Part.1.2014.BluRay.mel.mp4",
+        ];
+        assert_eq!(
+            rejected,
+            KNOWN_GAPS.to_vec(),
+            "{title}: rejected set changed; only the documented non-part gaps may remain"
+        );
+        assert_eq!(matched.len(), rows.len() - KNOWN_GAPS.len());
+    }
+
+    #[test]
+    fn the_part_title_posts_keep_their_own_rows() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/stream_part_titles.json"))
+                .expect("fixture");
+        // Exact counts, pinned against the captured origin rows. The remainder
+        // is NOT a Part-N failure: those rows carry an uploader/host PREFIX the
+        // matcher does not strip (`NPRH22.`, `MoviesClubXyz1.`, `TMW.`, `kmt.`,
+        // `D21.FUN.`, `TBPIndex.`, `BluRayJe.`, `「.Showfliix.」`, …), a leading
+        // quality token (`480p.` — see KNOWN_GAPS in the test above), or are a
+        // different film's crop (`The.Hunger.Games.Part.1…` without
+        // `Mockingjay`, `…Part.1.20.mkv`). The origin's own answer for this
+        // title excludes the same uploader-prefixed rows: its 79 rows are a
+        // subset of this post's 103.
+        let expected = [("19977", 79usize), ("19978", 74usize)];
+        for (post, (id, want)) in fixture["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(expected)
+        {
+            assert_eq!(post["id"].as_str().unwrap(), id);
+            let title = post["title"].as_str().unwrap();
+            let year = post["year"].as_str().unwrap_or("");
+            let rows = post["rows"].as_array().unwrap();
+            let accepted = rows
+                .iter()
+                .filter(|r| {
+                    movie_file_matches_title(
+                        r["title"].as_str().unwrap(),
+                        title,
+                        year,
+                        r["caption"].as_str().unwrap_or(""),
+                        "",
+                    )
+                })
+                .count();
+            assert_eq!(
+                accepted, want,
+                "pm:post:{id} {title}: {accepted} of {} rows accepted",
+                rows.len()
+            );
+        }
+    }
+
+    /// The fix must not turn a Part 1 request into a Part 2 list. The marker is
+    /// kept only when it NAMES the requested part; a sibling part is still a
+    /// different film (the sequel guard's job, which runs on the un-stripped
+    /// name now that the marker survives).
+    #[test]
+    fn a_part_n_request_still_rejects_the_sibling_part() {
+        assert!(movie_file_matches_title(
+            "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.BluRay.x264.mkv",
+            "The Hunger Games: Mockingjay - Part 1 2014 • Movie",
+            "2014",
+            "",
+            ""
+        ));
+        assert!(!movie_file_matches_title(
+            "The.Hunger.Games.Mockingjay.Part.2.2015.1080p.BluRay.x264.mkv",
+            "The Hunger Games: Mockingjay - Part 1 2014 • Movie",
+            "2014",
+            "",
+            ""
+        ));
+        // …and the reverse direction.
+        assert!(!movie_file_matches_title(
+            "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.BluRay.x264.mkv",
+            "The Hunger Games: Mockingjay - Part 2 2015 • Movie",
+            "2015",
+            "",
+            ""
+        ));
+    }
+
+    /// A genuine split volume is still stripped: `part001` is a padded volume
+    /// index, never title text, even when the title names Part 1.
+    #[test]
+    fn a_zero_padded_volume_is_always_a_split_marker() {
+        assert_eq!(
+            strip_split_parts("movie 2024 part 1 1080p", None),
+            "movie 2024 1080p"
+        );
+        assert_eq!(
+            strip_split_parts("movie 2024 part 1 1080p", Some(1)),
+            "movie 2024 part 1 1080p"
+        );
+        assert_eq!(
+            strip_split_parts("movie 2024 part 2 1080p", Some(1)),
+            "movie 2024 1080p"
+        );
+        assert_eq!(
+            strip_split_parts("movie 2024 part001", Some(1)),
+            "movie 2024"
+        );
+        // The caption's dotted form reduces to the same thing.
+        assert_eq!(
+            strip_split_parts("the hunger games mockingjay part 1", Some(1)),
+            "the hunger games mockingjay part 1"
+        );
+    }
+
+    /// The rows the fix brings back must classify like any other release: the
+    /// `Part.1` token is title text, not a tag, and must not shift the
+    /// resolution off `1080p`/`720p`. (`categorize_quality_key` is a separate
+    /// question — it reads the SOURCE tag from title AND caption; the truncated
+    /// `BluR` in the name is not `bluray` on its own, but the real row's caption
+    /// supplies `…BluRay…`, which is why the live list shows it as BluRay.)
+    #[test]
+    fn part_title_rows_classify_their_resolution() {
+        for (name, want) in [
+            (
+                "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.10bit.BluR.mkv",
+                "1080p",
+            ),
+            (
+                "The.Hunger.Games.Mockingjay.Part.1.2014.720p.BluRay.x264.mkv",
+                "720p",
+            ),
+            (
+                "The.Hunger.Games.Mockingjay.Part.2.2015.480p.BluRay.x264.mkv",
+                "sd",
+            ),
+            (
+                "The.Hunger.Games.Mockingjay.Part.1.2014.mp4",
+                "unknown",
+            ),
+        ] {
+            assert_eq!(
+                categorize_resolution_key(name, ""),
+                want,
+                "resolution of {name}"
+            );
+        }
+        // The name alone carries no source token, so the quality key is
+        // `unknown` — in PHP, Kotlin and here. Pinned so nobody "fixes" the
+        // filter by widening the source table (that would resurrect every
+        // truncated tag fleet-wide).
+        assert_eq!(
+            categorize_quality_key(
+                "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.10bit.BluR.mkv",
+                ""
+            ),
+            "unknown"
+        );
+    }
+
+    /// The `Part N` rows must also SURVIVE the route's filter stage. Matching
+    /// them is not enough: `group_split_parts()` runs next, and a bogus
+    /// `total_parts` marks every row `split_orphan`, which
+    /// `apply_stream_filters()` drops even with `exclude_part_title` off. This
+    /// is the second half of `pm:post:19977` — measured 2026-12-12, the filter
+    /// stage kept **0 of 79** before `plausible_total_parts()` and 55 after (the
+    /// live `qualities.unknown = false` setting hides the rest).
+    #[test]
+    fn the_filter_stage_keeps_the_part_rows() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/stream_part_titles.json"))
+                .expect("fixture");
+        let post = &fixture["posts"][0];
+        let (title, year) = (
+            post["title"].as_str().unwrap(),
+            post["year"].as_str().unwrap(),
+        );
+        let mut items: Vec<FileItem> = post["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                movie_file_matches_title(
+                    r["title"].as_str().unwrap(),
+                    title,
+                    year,
+                    r["caption"].as_str().unwrap_or(""),
+                    "",
+                )
+            })
+            .map(|r| FileItem {
+                title: r["title"].as_str().unwrap().to_string(),
+                caption: r["caption"].as_str().unwrap_or("").to_string(),
+                file_size: 900_000_000,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(items.len(), 79, "matched before the filter stage");
+        group_split_parts(&mut items);
+        let orphans: Vec<&String> = items
+            .iter()
+            .filter(|i| i.split_orphan)
+            .map(|i| &i.title)
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "no row of a Part-N film is an orphan: {orphans:#?}"
+        );
+        // The live install's `stream_config`: everything on except
+        // `qualities.unknown`, which is the setting the card named.
+        let mut cfg = StreamFilterConfig::default();
+        cfg.qualities.insert("unknown".to_string(), false);
+        let kept = apply_stream_filters(&items, &cfg);
+        assert_eq!(kept.len(), 55, "kept rows with the live config");
+    }
+
+    /// A 4-digit number after the part index is the release YEAR, not a sibling
+    /// count. `…Mockingjay.Part.1.2014…` used to parse as "part 1 of 2014".
+    #[test]
+    fn a_year_after_the_part_number_is_not_a_part_count() {
+        let info = extract_split_part_info(
+            "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.BluRay.x264.mkv",
+            "",
+        );
+        assert_eq!(info.part_num, 1);
+        assert_eq!(info.total_parts, 0, "2014 is the year, not a count");
+        assert!(!info.terminal, "a mid-name Part.1 is a title, not a volume");
+
+        // A declared total still parses, in the name…
+        let info = extract_split_part_info("Movie.2020.Part.1.of.4.1080p.mkv", "");
+        assert_eq!((info.part_num, info.total_parts), (1, 4));
+        // …and in the caption.
+        let info = extract_split_part_info("Movie.2020.Part.1.1080p.mkv", "Movie Part 1 of 2");
+        assert_eq!((info.part_num, info.total_parts), (1, 2));
+    }
+
+    /// `tt1396484` — *It* (2017). The origin's TITLE search cannot answer a
+    /// two-letter keyword (`stream-files?title=It&year=2017` → `total: 0`), while
+    /// its ID search answers 142 rows (`stream-files?type=movie&id=tt1396484`).
+    /// The route now asks by id when every title rung is empty; this pins the
+    /// matcher half: the rows that carry 2017 match, and the ±1-year neighbours
+    /// are dropped by the route's exact-before-near rule (`year_keep_mask`), not
+    /// by the matcher.
+    #[test]
+    fn the_it_2017_by_id_rows_keep_only_the_exact_year() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/stream_it_2017.json")).expect("fixture");
+        let title = fixture["title"].as_str().unwrap();
+        let year = fixture["year"].as_str().unwrap();
+        assert_eq!((title, year), ("It", "2017"));
+        let rows = fixture["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 142, "the by-id answer, as captured");
+        let matched: Vec<(String, YearTier)> = rows
+            .iter()
+            .filter_map(|r| {
+                let t = r["title"].as_str().unwrap();
+                let c = r["caption"].as_str().unwrap_or("");
+                movie_file_matches_title(t, title, year, c, "")
+                    .then(|| (t.to_string(), movie_year_tier(t, c, year)))
+            })
+            .collect();
+        let keep = year_keep_mask(&matched.iter().map(|(_, tier)| *tier).collect::<Vec<_>>());
+        let kept: Vec<&String> = matched
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| *k)
+            .map(|((t, _), _)| t)
+            .collect();
+        println!(
+            "It (2017): matched {} of {}; kept after the year gate {}",
+            matched.len(),
+            rows.len(),
+            kept.len()
+        );
+        // Every kept row must be a 2017 row; a 2016/2018 file is the neighbouring
+        // release and must not ride along.
+        for t in &kept {
+            assert!(
+                t.contains("2017"),
+                "a non-2017 row survived the year gate: {t}"
+            );
+        }
+        assert!(kept.len() > 100, "kept {} of 142", kept.len());
     }
 }

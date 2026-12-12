@@ -4288,7 +4288,7 @@ async fn handle_external_stream(
     }
 
     let kind = if item_type == "series" || season > 0 { "series" } else { "movie" };
-    let (resolved, resolved_year, mut files) =
+    let (mut resolved, resolved_year, mut files) =
         crate::wp_data::stream_files_by_title(kind, &title, &year, item_id).await;
     if year.is_empty() && !resolved_year.is_empty() {
         year = resolved_year;
@@ -4312,6 +4312,38 @@ async fn handle_external_stream(
                 if !r3.is_empty() {
                     title = r3;
                 }
+            }
+        }
+    }
+    // ID-ONLY FALLBACK: a title the origin's full-text index cannot answer.
+    //
+    // `It` (2017) is the measured case: `stream-files?title=It&year=2017` — and
+    // every cleaned/AKA variant of it — answers `total: 0`, because a
+    // two-letter word is not a searchable token, while the SAME endpoint
+    // answers **142** rows for `id=tt1396484` (`resolved_title: "It"`). Every
+    // rung above is title-keyed, so the item answered "No Streams Found" with
+    // 142 files sitting in the origin.
+    //
+    // It asks by id exactly like the empty-title probe at (1), and only after
+    // the title rungs returned NOTHING, so a non-empty answer is never changed.
+    if files.is_empty() && origin_resolves_by_id(prefix) {
+        let bare_id = origin_probe_id(prefix, &value);
+        let (id_title, id_year, id_files) =
+            crate::wp_data::stream_files_by_title(kind, "", "", &bare_id).await;
+        if !id_files.is_empty() {
+            log(
+                "stream: title search empty, origin id search answered",
+                &serde_json::json!({
+                    "item_id": item_id, "id": bare_id, "title": id_title,
+                    "year": id_year, "files": id_files.len(),
+                }),
+            );
+            files = id_files;
+            if !id_title.is_empty() {
+                resolved = id_title;
+            }
+            if year.is_empty() && !id_year.is_empty() {
+                year = id_year;
             }
         }
     }

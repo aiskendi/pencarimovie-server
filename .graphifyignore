@@ -1,0 +1,30 @@
+# graphify scan exclusions for this workspace.
+#
+# .gitignore already covers target/, storage/, android/, docs/, plans/, scripts/
+# and *.log. These are the untracked build/scratch trees it misses (the rule in
+# .gitignore is `target/`, so the sibling `target-testfix/` slips through) --
+# together ~528 files of compiled output and test copies that carry no design
+# signal and dominate the corpus count.
+target-testfix/
+dist-stress/
+.pm-test-public/
+.hallmark/
+fdroid/
+
+# Generated graph output must never feed back into the next scan.
+graphify-out/
+
+# Dashboard build output and vendored libraries. These are minified, so every
+# symbol the AST sees is an obfuscated name (_3(), $4(), a5()): they dominated
+# the first pass with ~1,300 junk nodes and swallowed 9 of the 20 largest
+# communities. Real hand-written UI code in public/ is kept (app.js,
+# dashboard.js, configure.js, boot-guard.js, nuvio.env.js, appinfo.json).
+public/app.bundle.js
+public/core-js.bundle.js
+public/assets/
+# Translation catalogues: data, not code. 36 locale files parse as thousands of
+# key nodes and carry no design relationships.
+public/res/i18n/
+
+# Root-level scratch originals copied in from the live server.
+.origin-*.php

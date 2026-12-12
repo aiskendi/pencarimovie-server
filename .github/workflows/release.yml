@@ -222,13 +222,31 @@ jobs:
     # a stale cargo config on a build box) decides today, and the
     # "Portability gate" step below proves it on an emulated pre-AVX CPU before
     # anything is uploaded. Never set this to `native`.
+    #
+    # ── AND WHY RUSTFLAGS ALONE IS NOT ENOUGH (3.1.9) ─────────────────────────
+    # RUSTFLAGS only reaches rustc. `ring` is C, compiled by `cc`/GCC, and the
+    # compiler's own default decides its ISA. `ubuntu-latest` now resolves to the
+    # Ubuntu 26.04 image, whose amd64v3 packages ship GCC 15.2 built
+    # `--with-arch-64=x86-64-v3`, so 3.1.9 carried 3,167 BMI1/BMI2 instructions —
+    # every one of them in the C blob at the end of .text, none in the Rust half —
+    # and SIGILL'd (exit 132) on every pre-Haswell CPU exactly like 3.0.x. The C
+    # half is pinned two ways now: `CFLAGS_<target>` below, and running this leg on
+    # ubuntu-24.04 (whose GCC has no v3 default). The "ISA audit" step is the
+    # static half of the gate: it needs no qemu and cannot be skipped by a harness.
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # `cc` reads CFLAGS_<target-with-underscores>. This is the only thing that
+      # pins the C compiler; RUSTFLAGS does not apply to it.
+      CFLAGS_x86_64_unknown_linux_gnu: ${{ matrix.cflags }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # PINNED, not `ubuntu-latest`. 26.04 (what `latest` resolves to) ships
+          # the amd64v3 rebuilds, and its GCC defaults to `-march=x86-64-v3`,
+          # which is what put BMI1/BMI2 into 3.1.9's C half. 24.04's GCC has no
+          # such default; the explicit CFLAGS pin below is the belt to this braces.
+          - os: ubuntu-24.04
             artifact: linux-x86_64
             musl_target: x86_64-unknown-linux-musl
             container_arch: amd64
@@ -242,6 +260,12 @@ jobs:
             # every backend to its scalar path, which is what actually keeps the
             # artifact bootable on a Celeron.
             rustflags: "-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c"
+            # The C half (ring, via cc). `-march=x86-64` is the whole baseline: it
+            # turns off AVX, AVX2, FMA, BMI1, BMI2, MOVBE and ADX in one flag, and
+            # overrides a distro compiler built with `--with-arch-64=x86-64-v3`.
+            # No `-O` here on purpose: cc already passes the profile's opt level,
+            # and a second one would silently downgrade ring to whatever we typed.
+            cflags: "-march=x86-64"
           - os: ubuntu-24.04-arm
             artifact: linux-aarch64
             musl_target: aarch64-unknown-linux-musl
@@ -250,6 +274,9 @@ jobs:
             bin_dir: target/release
             # aarch64 has no baseline flag to pin here; `generic` is the default.
             rustflags: ""
+            # No C half to pin: the only C in the tree is ring, and ARM has no
+            # BMI/AVX equivalent to leak in through the compiler default.
+            cflags: ""
           - os: windows-latest
             artifact: windows-x86_64
             musl_target: ""
@@ -257,6 +284,9 @@ jobs:
             extra_target: ""
             bin_dir: target/release
             rustflags: "-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c"
+            # MSVC has no `-march`; its baseline is x86-64 already. The var is
+            # Linux-target-specific and stays empty here on purpose.
+            cflags: ""
           # macos-15 is arm64. Pinned (not macos-latest) so the two macOS legs
           # cannot collapse onto the same architecture when GitHub advances
           # `latest` — that would silently mislabel both artifacts.
@@ -270,6 +300,7 @@ jobs:
             extra_target: ""
             bin_dir: target/release
             rustflags: ""
+            cflags: ""
           - os: macos-15
             artifact: macos-x86_64
             musl_target: ""
@@ -277,6 +308,7 @@ jobs:
             extra_target: x86_64-apple-darwin
             bin_dir: target/x86_64-apple-darwin/release
             rustflags: ""
+            cflags: ""
     steps:
       - uses: actions/checkout@v5
         with:
@@ -292,6 +324,37 @@ jobs:
       # only job is to behave identically on the user's machine. The 3.0.x AVX2
       # hunt had exactly this shape: a build nobody could reproduce.
       - uses: dtolnay/rust-toolchain@1.99.1
+
+      # ── STATIC half of the portability gate: ask the C compiler, no qemu ─────
+      # RUSTFLAGS pins rustc; nothing pinned `cc`, and ring's C is compiled by it.
+      # 3.1.9 was built on ubuntu-latest, which now resolves to Ubuntu 26.04: its
+      # amd64v3 GCC 15.2 defaults to `-march=x86-64-v3`, so the C blob carried
+      # `andn`/`mulx` and the server SIGILL'd (exit 132) on every pre-Haswell CPU
+      # at first TLS use. The boot gate below could not answer on that runner
+      # ("boot check not answerable") and shipped anyway, so nothing checked this.
+      #
+      # A byte scan of the binary cannot be the check: ring's own pregenerated asm
+      # legitimately contains BMI1/BMI2/ADX (`x86_64-mont5`, `p256`, chacha) for
+      # its runtime-dispatched paths, so a "zero BMI instructions" rule would fail
+      # every good build. Ask the compiler the question it actually answers: with
+      # the flags this job builds with, does the default ISA go above x86-64?
+      - name: ISA audit (C compiler baseline)
+        if: matrix.artifact == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CFLAGS="${CFLAGS_x86_64_unknown_linux_gnu:-}"
+          echo "CC=${CC:-<unset>}"
+          echo "CFLAGS_x86_64_unknown_linux_gnu=${CFLAGS:-<unset>}"
+          MACROS=$(echo | cc $CFLAGS -dM -E -)   # shellcheck disable=SC2086
+          ABOVE=$(printf '%s\n' "$MACROS" \
+            | grep -E '^#define (__AVX__|__AVX2__|__AVX512F__|__BMI__|__BMI2__|__FMA__|__MOVBE__|__ADX__) ' || true)
+          if [ -n "$ABOVE" ]; then
+            echo "::error::the C compiler targets an ISA above x86-64, so ring's C will too and the server will SIGILL (exit 132) on every pre-Haswell CPU — the 3.1.9 bug. Set CFLAGS_x86_64_unknown_linux_gnu to '-march=x86-64' (it is in the job env; check it reaches cc) and build this leg on ubuntu-24.04."
+            printf '%s\n' "$ABOVE"
+            exit 1
+          fi
+          echo "OK: C compiler targets the x86-64 baseline"
 
       # Skipped on the macOS Intel leg, which produces its binary via the cross
       # target below — building the host arch there too would compile the crate
@@ -392,8 +455,12 @@ jobs:
       # A smoke test on the runner proves nothing about the CPUs users have: the
       # runner has AVX-512, so an AVX2-only binary boots there and dies on a
       # Celeron the moment it does real work. Both Linux artifacts are booted on
-      # a guest CPU with AVX/AVX2/FMA removed and must answer /api/version. The
-      # binary is the one artifact the release publishes, container included.
+      # a guest CPU with AVX/AVX2/FMA/BMI1/BMI2/ADX removed and must answer
+      # /api/version. The binary is the one artifact the release publishes,
+      # container included. NOTE: this half is best-effort (a runner whose qemu
+      # cannot execute dynamic binaries downgrades it to a warning — that is how
+      # 3.1.9 shipped), which is why the static "ISA audit" step above exists and
+      # is allowed to fail the build.
       - name: Portability gate (pre-AVX CPU)
         if: matrix.artifact == 'linux-x86_64'
         shell: bash
@@ -418,7 +485,12 @@ jobs:
           # the gate report the harness as if it were the artifact. Verified on a
           # working harness that this spec boots a pinned build and still traps the
           # shipped 3.0.5 binary, so it is green- and red-capable.
-          SPEC="max,-avx,-avx2,-fma,-f16c"
+          #
+          # BMI1/BMI2/ADX are named explicitly. "Pre-AVX" was never the whole
+          # story: 3.1.9 trapped on `andn` (BMI1) at first TLS use while this spec
+          # still passed it, because `andn`/`mulx` arrived through the C compiler,
+          # not through AVX. Adding the features costs nothing and closes the class.
+          SPEC="max,-avx,-avx2,-fma,-f16c,-bmi1,-bmi2,-adx"
 
           # Can this qemu execute a DYNAMIC glibc binary on -cpu Nehalem at all?
           # On the current ubuntu-latest runner it cannot - even `/bin/true` SIGILLs

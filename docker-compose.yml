@@ -13,11 +13,22 @@ services:
         limits:
           memory: 2G
     volumes:
-      # The image sets PM_APP_ROOT=/data (see Dockerfile / Dockerfile.release), so
-      # /data is where sessions, auth.json, the api secret, the cache and the
-      # reports live. This used to mount /app/storage, which no image uses — the
-      # volume was silently discarded and every `docker compose up` started from
-      # an empty install (bot token re-entry + fresh guest provisioning each time).
+      # `PM_APP_ROOT=/data` (Dockerfile / Dockerfile.release): sessions, auth.json,
+      # the api secret, the cache and the reports live there, and /data is the only
+      # directory that must outlive the container. This used to mount
+      # /app/storage, which no image uses — the volume was silently discarded and
+      # every `docker compose up` started from an empty install (bot token
+      # re-entry + fresh guest provisioning each time).
+      #
+      # A NAMED volume, deliberately, and not `./storage:/data`. The image creates
+      # /data owned by uid 10001 and runs as 10001; Docker seeds a fresh named
+      # volume with that ownership, but a bind mount replaces it with the host
+      # directory's owner. On a normal Linux host (root-owned or 1000-owned
+      # ./storage) the server then cannot create /data/storage and comes up
+      # unauthenticated — the log says "this install cannot authenticate until
+      # storage is writable" and no guest bot is provisioned, with no container
+      # restart to make it obvious. If you really want a host path, chown it
+      # first: `sudo chown -R 10001:10001 ./storage` and use `- ./storage:/data`.
       #
       # There is deliberately NO `build:` here: this file consumes the PUBLISHED
       # multi-arch image. To build locally use
@@ -28,4 +39,7 @@ services:
       # release-workflow run and is what render.yaml pins, so use
       # `ghcr.io/aiskendi/pencarimovie-server:native` if you want a fix before the
       # next version tag.
-      - ./storage:/data
+      - pmdata:/data
+
+volumes:
+  pmdata:

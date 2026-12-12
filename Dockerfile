@@ -60,9 +60,15 @@ COPY desktop ./desktop
 # raising it, which is exactly how the released artifacts broke. Never use
 # `native` here. `uname -m` is the build/target arch: nothing in this file
 # cross-compiles.
+# `RUSTFLAGS` does NOT reach the C half. `ring` is compiled by `cc`/GCC, and a
+# host GCC configured for a newer ISA (Ubuntu 26.04's amd64v3 packages default to
+# `-march=x86-64-v3`) puts `andn`/`mulx` into the C blob no matter what the Rust
+# flags say. That is what made the 3.1.9 image SIGILL (exit 132) on every
+# pre-Haswell CPU. `CFLAGS` pins the C compiler to the same baseline.
 RUN set -eux; \
     if [ "$(uname -m)" = "x86_64" ]; then \
       export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c"; \
+      export CFLAGS="-march=x86-64"; \
     fi; \
     cargo build --release --locked \
  && cp target/release/pencarimovie-server /usr/local/bin/pencarimovie-server

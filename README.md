@@ -125,8 +125,19 @@ services:
     env_file:
       - .env
     volumes:
-      - ./storage:/data
+      - pencarimovie-data:/data
+
+volumes:
+  pencarimovie-data:
 ```
+
+The volume must be a **named** one (as above), not `./storage:/data`: the image
+runs as uid 10001 and creates `/data` owned by 10001, which Docker copies into a
+fresh named volume but *not* into a bind mount. With a root-owned `./storage`
+the server starts, cannot write `/data/storage`, and stays unauthenticated
+(`this install cannot authenticate until storage is writable` in `docker logs`).
+If you do want a host path, make it writable by that uid first:
+`sudo chown -R 10001:10001 ./storage`.
 
 ### Environment Variables (`.env`)
 

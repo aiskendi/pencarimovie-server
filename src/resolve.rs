@@ -81,11 +81,12 @@ const BATCH_MEMO_TTL: i64 = 90;
 /// long enough to collapse the burst that produced it.
 const BATCH_PENDING_MEMO_TTL: i64 = 15;
 
-/// Hard ceiling on how many codes one prefetch pass may send upstream.
+/// The ORIGIN'S OWN PENDING CAP, kept for reference.
 ///
-/// This is NOT a per-request limit (see [`BATCH_CHUNK`]). It mirrors the ORIGIN'S
-/// OWN PENDING CAP Ã¢â‚¬â€ `TGFILE_PREWARM_MAX_PENDING` (core-files.php:5332), which is
-/// 40 and keeps the NEWEST codes:
+/// This is NOT a per-request limit (see [`BATCH_CHUNK`]) and it no longer clamps
+/// the lane warm pass (`lane_warm_code_cap()` defaults to all codes). It mirrors
+/// `TGFILE_PREWARM_MAX_PENDING` (core-files.php:5332), which is 40 and keeps the
+/// NEWEST codes:
 ///
 /// ```php
 /// $pending = array_values(array_unique(array_merge($list, $pending)));
@@ -100,6 +101,7 @@ const BATCH_PENDING_MEMO_TTL: i64 = 15;
 ///
 /// 40 is still 3.3Ãƒâ€” the old `PREWARM_LIMIT` of 12, and it is the most the origin
 /// can hold anyway.
+#[allow(dead_code)]
 pub const PREWARM_HARD_CAP: usize = 40;
 
 fn miss_key(short_code: &str, bot_id: &str) -> String {
@@ -1883,14 +1885,21 @@ fn note_resolve_rate_limit(msg: &str, bot_id: &str) -> bool {
 /// bot, which is what this does Ã¢â‚¬â€ ahead of time, for the codes at the top of the
 /// list (the ones a viewer actually taps).
 ///
-/// Small on purpose: every code Ãƒâ€” lane is one origin mint (a Telegram send on the
-/// origin's side), so this trades list-time work for play-time latency and must
-/// stay a handful, not a list. `0` disables the pass.
+/// Defaults to ALL codes: every code in the list gets a warm pass per lane bot.
+/// The per-request bound is [`BATCH_CHUNK`] (50). An explicit `PM_LANE_WARM_CODES`
+/// still caps the pass (and `0` disables it); it is no longer clamped to
+/// [`PREWARM_HARD_CAP`]. [`usize::MAX`] means "all codes".
 pub fn lane_warm_code_cap() -> usize {
-    crate::storage::env("PM_LANE_WARM_CODES")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(3)
-        .min(PREWARM_HARD_CAP)
+    lane_warm_code_cap_from(crate::storage::env("PM_LANE_WARM_CODES").as_deref())
+}
+
+/// Pure half of [`lane_warm_code_cap`] so the default and the env override can be
+/// tested without touching the process environment.
+fn lane_warm_code_cap_from(raw: Option<&str>) -> usize {
+    match raw {
+        Some(v) => v.trim().parse::<usize>().unwrap_or(usize::MAX),
+        None => usize::MAX,
+    }
 }
 
 /// Every bot a body could be served by right now: the primary first, then each
@@ -1916,7 +1925,8 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
     out
 }
 
-/// Give every LANE bot its own row for the first codes of a list.
+/// Give every LANE bot its own row for the codes of a list, in parallel (four lanes
+/// in flight at once).
 ///
 /// Returns `(lanes_warmed, codes_resolved)`. Skips the primary (the caller already
 /// warmed it) and any code this process already holds a full resolve for.
@@ -1928,6 +1938,8 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
 /// lane already has and parks the rest in the origin's own paced queue, which is
 /// exactly the work this pass wants Ã¢â‚¬â€ and it costs a request, not a send.
 pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
+    use futures_util::StreamExt as _;
+
     let cap = lane_warm_code_cap();
     if cap == 0 {
         return (0, 0);
@@ -1936,47 +1948,62 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     if targets.len() < 2 {
         return (0, 0);
     }
-    let wanted: Vec<String> = codes
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut wanted: Vec<String> = codes
         .iter()
         .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .take(cap)
+        .filter(|c| !c.is_empty() && seen.insert(c.clone()))
         .collect();
+    if cap != usize::MAX {
+        wanted.truncate(cap);
+    }
     if wanted.is_empty() {
         return (0, 0);
     }
+    // Every lane bot except the primary, minus the ones already retired. Each gets
+    // the codes it neither has cached nor was just proven to miss.
+    let jobs: Vec<(String, Vec<String>)> = targets
+        .iter()
+        .skip(1)
+        .filter(|bot| !crate::session::is_bot_dead(bot))
+        .filter_map(|bot| {
+            let missing: Vec<String> = wanted
+                .iter()
+                .filter(|c| {
+                    resolve_shortcode_cached(c, bot).is_none()
+                        && cache::get("resolve_miss", &miss_key(c, bot)).is_none()
+                })
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                None
+            } else {
+                Some((bot.clone(), missing))
+            }
+        })
+        .collect();
+    // The batch endpoint is cheap and the request is already in the background, so
+    // fan the lanes out four at a time instead of one after another. Each call still
+    // chunks at BATCH_CHUNK inside resolve_shortcodes_batch_ext.
+    let results: Vec<(String, usize, WarmupResult)> = futures_util::stream::iter(jobs)
+        .map(|(bot, missing)| async move {
+            let n = missing.len();
+            let res = warmup_resolve_batch(&missing, &bot).await;
+            (bot, n, res)
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
     let mut lanes = 0usize;
     let mut warmed = 0usize;
-    for bot in targets.iter().skip(1) {
-        let missing: Vec<String> = wanted
-            .iter()
-            .filter(|c| {
-                resolve_shortcode_cached(c, bot).is_none()
-                    && cache::get("resolve_miss", &miss_key(c, bot)).is_none()
-            })
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        // A viewer pressing Play outranks a speculative warm-up: the origin relay
-        // is the same budget the stream needs (measured 2026-11-28: a Play that
-        // landed mid-pass waited 9.1 s for its first byte).
-        if crate::download::active_streams() > 0 {
-            log(
-                "lane warm-up abandoned - a stream started",
-                &serde_json::json!({"bot_id": bot, "lanes_done": lanes}),
-            );
-            return (lanes, warmed);
-        }
+    for (bot, code_count, res) in results {
         lanes += 1;
-        let res = warmup_resolve_batch(&missing, bot).await;
         warmed += res.resolved;
         log(
             "lane warm batch",
             &serde_json::json!({
                 "bot_id": bot,
-                "codes": missing.len(),
+                "codes": code_count,
                 "resolved": res.resolved,
                 "queued": res.pending,
                 "unknown": res.unknown,
@@ -2289,6 +2316,18 @@ mod tests {
         assert_eq!(lane_warm_targets("bot_a"), vec!["bot_a".to_string()]);
         assert_eq!(lane_warm_targets("  bot_a  "), vec!["bot_a".to_string()]);
         assert!(lane_warm_targets("").is_empty());
+    }
+
+    /// The lane warm pass is uncapped by default; only an explicit
+    /// `PM_LANE_WARM_CODES` limits it, and `0` still disables it.
+    #[test]
+    fn lane_warm_code_cap_defaults_to_all_codes() {
+        assert_eq!(lane_warm_code_cap_from(None), usize::MAX);
+        assert_eq!(lane_warm_code_cap_from(Some("")), usize::MAX);
+        assert_eq!(lane_warm_code_cap_from(Some("not-a-number")), usize::MAX);
+        assert_eq!(lane_warm_code_cap_from(Some(" 41 ")), 41);
+        assert_eq!(lane_warm_code_cap_from(Some("7")), 7);
+        assert_eq!(lane_warm_code_cap_from(Some("0")), 0);
     }
 
     /// The real `/resolve-files` row shape (measured against the origin): an id

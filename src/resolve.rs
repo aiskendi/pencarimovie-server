@@ -135,6 +135,32 @@ fn has_id(v: &Value) -> bool {
     !a.is_empty() || !b.is_empty()
 }
 
+/// The file id a resolve answer names, or empty.
+fn answer_id(v: &Value) -> String {
+    ["file_id_mt", "file_id_tmp", "file_id"]
+        .iter()
+        .map(|k| jstr(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+/// True when the answer names an id DIFFERENT from the one the caller already
+/// holds. A refresh that answers the same id is not a refresh: Telegram just
+/// refused that reference, so it must neither be memoised as the 10 s
+/// "resolve_fresh" answer nor be reused from the memo when the caller holds that
+/// same id (otherwise the next attempt hits the memo, sees the same id, and the
+/// download gives up with ORIGIN_BUSY).
+fn names_new_id(v: &Value, held: Option<&str>) -> bool {
+    let id = answer_id(v);
+    if id.is_empty() {
+        return false;
+    }
+    match held.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => id != h,
+        None => true,
+    }
+}
+
 /// `fresh=1` answered with a MESSAGE to read instead of a file_id.
 ///
 /// The origin names the message `saving_do_action()` recorded for the send, so the
@@ -200,14 +226,13 @@ fn file_size_of(v: &Value) -> u64 {
 }
 
 pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
-    // NOT AN ANCHOR: a message id the ORIGIN named (2026-11-30).
-    //
-    // `src_message_id` comes from the send the ORIGIN performed, so it addresses a
-    // message in that sender's chat. Reading it back needs a peer this session does
-    // not hold, and every attempt answered `message_did_not_come_back` Ã¢â‚¬â€ measured over
-    // one suite run: 4 reads, 4 declined, ids 3980244 / 2687333 / 19345496 / 7733604.
-    // Only a message THIS bot sent is one it can read by id, so anchors are written by
-    // `mint::resend()` (its own sendMedia reply) and by `read_target()` alone.
+    // 2026-12-19: the origin's src_message_id is seeded as a read anchor at the end
+    // of this function. grammers' getMessages for a private chat needs only the
+    // message id (a peer is not required), so the earlier "not an anchor" rule —
+    // written when the origin-named message declined on a peer this session did not
+    // hold — left every stale-reference refresh with 
+o_anchor_for_this_pair.
+    // read_target()/mint::resend() still write their own (stronger) anchors.
     let _ = (short_code, bot_id, data);
     if !has_id(data) {
         return;
@@ -243,6 +268,16 @@ pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
     // A success always clears the negative marker, so a code that resolves later is
     // immediately eligible again.
     cache::invalidate("resolve_miss", &key);
+    // Seed the read anchor from the message the ORIGIN named. Without this every
+    // stale-reference refresh logged `read-refresh declined {msg_id:0,
+    // reason:"no_anchor_for_this_pair"}` and fell through to the relay mint. The
+    // document id is checked against the held file id on the read (doc_id 0 =
+    // unknown here), so a message that names another document is still declined.
+    let src_msg = data.get("src_message_id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    if src_msg > 0 && !short_code.trim().is_empty() && !bot_id.trim().is_empty() {
+        let src_peer = data.get("src_peer_id").and_then(|x| x.as_i64()).unwrap_or(0);
+        crate::mint::remember_anchor(bot_id, short_code, src_msg, src_peer, 0, 0);
+    }
 }
 
 pub fn invalidate_resolve_cache(short_code: &str, bot_id: &str) {
@@ -308,12 +343,20 @@ pub async fn resolve_shortcode_fresh_from(
 ) -> Value {
     let key = cache_key(short_code, bot_id);
     if let Some(v) = cache::get("resolve_fresh", &key) {
-        if has_id(&v) {
+        if has_id(&v) && names_new_id(&v, held) {
             log(
                 "fresh resolve memo hit - reusing the refresh",
                 &serde_json::json!({"short_code": short_code, "bot_id": bot_id}),
             );
             return (*v).clone();
+        }
+        if has_id(&v) {
+            // The memo holds the very id the caller is trying to replace (the
+            // answer that was just refused): reuse is pointless, ask again.
+            log(
+                "fresh resolve memo holds the refused id - resolving again",
+                &serde_json::json!({"short_code": short_code, "bot_id": bot_id}),
+            );
         }
     }
     log(
@@ -326,7 +369,7 @@ pub async fn resolve_shortcode_fresh_from(
     // [`resolve_shortcode_status_inner`] runs first and only a `None` from it
     // reaches that knob.
     let res = resolve_shortcode_from(short_code, bot_id, true, held).await;
-    if has_id(&res) {
+    if has_id(&res) && names_new_id(&res, held) {
         cache::put("resolve_fresh", &key, &res, FRESH_MEMO_TTL, 0);
     }
     res
@@ -347,7 +390,7 @@ pub async fn resolve_shortcode_forced(short_code: &str, bot_id: &str, held: Opti
     let key = cache_key(short_code, bot_id);
     invalidate_resolve_cache(short_code, bot_id);
     let res = resolve_shortcode_from(short_code, bot_id, true, held).await;
-    if has_id(&res) {
+    if has_id(&res) && names_new_id(&res, held) {
         cache::put("resolve_fresh", &key, &res, FRESH_MEMO_TTL, 0);
     }
     res

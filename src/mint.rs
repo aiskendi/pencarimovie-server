@@ -753,6 +753,27 @@ pub async fn refresh_by_read(bot_id: &str, short_code: &str, current_id: &str) -
         crate::cache::invalidate("mint_anchor", &anchor_key(bot_id, short_code));
         return None;
     }
+    // doc_id == 0: the anchor was seeded from the origin's src_message_id (2026-12-19)
+    // and carries no document id. A read without a peer could name another chat's
+    // message, so compare the document against the id this request already holds.
+    if doc_id == 0 {
+        if let Ok(held) = fileid::decode_file_id(current_id) {
+            if held.id != doc.id {
+                log(
+                    "the origin-named message carries a different document - falling back",
+                    &serde_json::json!({
+                        "bot_id": bot_id,
+                        "short_code": short_code,
+                        "msg_id": msg_id,
+                        "want_doc": held.id,
+                        "got_doc": doc.id,
+                    }),
+                );
+                crate::cache::invalidate("mint_anchor", &anchor_key(bot_id, short_code));
+                return None;
+            }
+        }
+    }
 
     // Keep the id's own type/version bytes and swap only what a new reference moves.
     let id = match rebuilt_id(current_id, &doc) {

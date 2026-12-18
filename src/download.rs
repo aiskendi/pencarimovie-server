@@ -6225,7 +6225,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         //
         // A body addressed by a `file_id` alone has no short code to mint from,
         // so it stays single-lane by construction.
-        let mut body_lanes: Vec<std::sync::Arc<LaneIo>> = Vec::new();
+        let body_lanes: std::sync::Arc<std::sync::RwLock<Vec<std::sync::Arc<LaneIo>>>> =
+            std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
         let primary_api_id = crate::lanes::registry()
             .map(|r| r.default_lane().api_id)
             .unwrap_or(0);
@@ -6271,16 +6272,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     let entry = entry_for_task.clone();
                     let target = target_for_task.clone();
                     async move {
-                        if let Some((started, handle)) = pre {
-                            let budget = std::time::Duration::from_secs(6)
-                                .saturating_sub(started.elapsed())
-                                .max(std::time::Duration::from_millis(750));
-                            return match tokio::time::timeout(budget, handle).await {
-                                Ok(Ok(v)) => v,
-                                _ => None,
-                            };
+                        // No timeout here: the body start waits only the short grace
+                        // below, and a lane that finishes later joins the live set.
+                        if let Some((_started, handle)) = pre {
+                            return handle.await.unwrap_or(None);
                         }
-                        let fut = body_lane(
+                        body_lane(
                             lane,
                             code,
                             file_size_for_task,
@@ -6289,11 +6286,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                             bot,
                             entry,
                             target,
-                        );
-                        match tokio::time::timeout(std::time::Duration::from_secs(6), fut).await {
-                            Ok(v) => v,
-                            Err(_) => None,
-                        }
+                        )
+                        .await
                     }
                 });
                 // START THE BODY ON THE FIRST LANES THAT MINT ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â do not wait for all.
@@ -6314,26 +6308,54 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 for f in futures {
                     set.push(f);
                 }
-                body_lanes = Vec::new();
+                if let Ok(mut w) = body_lanes.write() {
+                    w.clear();
+                }
                 loop {
                     let left = lane_deadline.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() {
                         break;
                     }
                     match tokio::time::timeout(left, set.next()).await {
-                        Ok(Some(Some(io))) => body_lanes.push(std::sync::Arc::new(io)),
+                        Ok(Some(Some(io))) => {
+                            if let Ok(mut w) = body_lanes.write() {
+                                w.push(std::sync::Arc::new(io));
+                            }
+                        }
                         Ok(Some(None)) => {}
                         Ok(None) => break,
                         Err(_) => break,
                     }
                 }
-                if body_lanes.len() > 1 {
+                // A lane that mints after the grace window is not lost: it is
+                // added to this body's live lane set, so every part that starts
+                // from now on can pick it (`pick_lane` reads the set per part).
+                {
+                    let lanes_live = body_lanes.clone();
+                    let code_log = short_code_for_task.clone();
+                    tokio::spawn(async move {
+                        while let Some(v) = set.next().await {
+                            if let Some(io) = v {
+                                let api_id = io.lane.api_id;
+                                if let Ok(mut w) = lanes_live.write() {
+                                    w.push(std::sync::Arc::new(io));
+                                }
+                                log(
+                                    "lane joined the body late",
+                                    &serde_json::json!({"api_id": api_id, "short_code": code_log}),
+                                );
+                            }
+                        }
+                    });
+                }
+                let joined = body_lanes.read().map(|g| g.clone()).unwrap_or_default();
+                if joined.len() > 1 {
                     log(
                         "download stream using api_id lanes",
                         &serde_json::json!({
-                            "lanes": body_lanes.len(),
+                            "lanes": joined.len(),
                             "wanted": wanted,
-                            "api_ids": body_lanes
+                            "api_ids": joined
                                 .iter()
                                 .map(|l| l.lane.api_id)
                                 .collect::<Vec<i32>>(),
@@ -6352,18 +6374,21 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 }
             }
         }
-        if body_lanes.is_empty() {
+        if body_lanes.read().map(|g| g.is_empty()).unwrap_or(true) {
             // No registry, or nothing usable: the single-lane shape, using the
             // entry and target the preflight already proved.
             let pool = crate::telegram::shared_pool()
                 .unwrap_or_else(|| std::sync::Arc::new(crate::telegram::TelegramPool::new(1, 1)));
             let lane = crate::lanes::Lane::new(0, pool, &bot_for_task);
-            body_lanes.push(std::sync::Arc::new(LaneIo::new(
+            let io = std::sync::Arc::new(LaneIo::new(
                 lane,
                 entry_for_task.clone(),
                 target_for_task.clone(),
                 bot_for_task.clone(),
-            )));
+            ));
+            if let Ok(mut w) = body_lanes.write() {
+                w.push(io);
+            }
         }
         // The body's starting id, for the mid-body local re-send (CHANGE 1).
         let held_for_body = persist_id.clone();
@@ -6371,7 +6396,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // last is the one that proved a live reference).
         let refreshed_id: std::sync::Arc<std::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        let body_lanes = std::sync::Arc::new(body_lanes);
+
 
         let stream = futures_util::stream::iter(plan.into_iter().enumerate().map(|(i, (p, w))| {
             let lanes = body_lanes.clone();
@@ -6387,13 +6412,17 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // refreshed its own reference, and only then handed to another
                 // lane. A part is never in flight twice, and
                 // `buffered(prefetch)` still emits strictly in file order.
+                let lanes_now: Vec<std::sync::Arc<LaneIo>> = lanes
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let mut tried: Vec<usize> = Vec::new();
                 let mut last: Option<crate::telegram::GramErr> = None;
-                while tried.len() < lanes.len() {
-                    let Some(idx) = pick_lane(&lanes, &tried) else {
+                while tried.len() < lanes_now.len() {
+                    let Some(idx) = pick_lane(&lanes_now, &tried) else {
                         break;
                     };
-                    let io = &lanes[idx];
+                    let io = &lanes_now[idx];
                     // Counted while this lane works on the part, so the next pick
                     // sees a loaded lane as loaded.
                     let _in_flight = io.lane.begin_part();
@@ -6763,7 +6792,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         {
             let elapsed = body_started.elapsed().as_secs_f64().max(0.001);
             let sent = total.saturating_sub(remaining);
-            let per_lane: Vec<serde_json::Value> = body_lanes
+            let summary_lanes = body_lanes.read().map(|g| g.clone()).unwrap_or_default();
+            let per_lane: Vec<serde_json::Value> = summary_lanes
                 .iter()
                 .map(|io| {
                     serde_json::json!({
@@ -6782,7 +6812,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 "download stream lane summary",
                 &serde_json::json!({
                     "short_code": short_code_for_task,
-                    "lanes": body_lanes.len(),
+                    "lanes": summary_lanes.len(),
                     "bytes_sent": sent,
                     "elapsed_s": (elapsed * 10.0).round() / 10.0,
                     "mbps": ((sent as f64 / 1_048_576.0) / elapsed * 100.0).round() / 100.0,

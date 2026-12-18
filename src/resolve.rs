@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
 use crate::cache;
 use crate::config::wp_api_base;
@@ -1429,6 +1430,14 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
             bots.push(id.to_string());
         }
     }
+    // The api_id lanes serve the body; their bots are candidates too (2026-12-18).
+    // The local pool is often empty on a desktop install, so without this the
+    // "concurrent" race ran one bot while 19 lanes minted for the same code.
+    for id in lane_warm_targets("") {
+        if !crate::session::is_bot_dead(&id) && !bots.iter().any(|b| b == &id) {
+            bots.push(id);
+        }
+    }
 
     let mut last = Value::Object(serde_json::Map::new());
     // A bot the origin quoted a wait for goes to the BACK of the order, not out of
@@ -1448,10 +1457,26 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
             }),
         );
     }
-    for bot in ready.into_iter().chain(parked) {
-        // Boxed: `resolve_shortcode_concurrent` is reachable from
-        // `resolve_shortcode`, so the future would otherwise be infinitely sized.
-        let res = Box::pin(resolve_shortcode(short_code, &bot, false)).await;
+    // EVERY CANDIDATE BOT IS ASKED AT ONCE, FIRST USABLE ANSWER WINS (2026-12-18).
+    //
+    // Sequential probing made the whole pool wait behind the first bot's cold
+    // mint (~10 s) while another bot answered in ~1 s; the download pre-flight
+    // then hit its 15 s budget and answered 503 ORIGIN_BUSY while the winning
+    // id was already sitting in a lane's mint cache. Dropping `racing` cancels
+    // the losers, so no request outlives the race.
+    let mut racing: FuturesUnordered<_> = ready
+        .into_iter()
+        .chain(parked)
+        .map(|bot| {
+            let sc = short_code.to_string();
+            async move {
+                let res = resolve_shortcode(&sc, &bot, false).await;
+                (bot, res)
+            }
+        })
+        .collect();
+
+    while let Some((bot, res)) = racing.next().await {
         if has_id(&res) {
             return res;
         }
@@ -1464,18 +1489,10 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
         }
         // A BUSY ORIGIN IS A GLOBAL VERDICT, not a per-bot miss.
         //
-        // `resolve_shortcode` already waited out the advertised `retry_after` once
-        // per call (5 s), so walking the rest of the pool pays that wait again for
-        // every bot AND fires two requests per bot at the endpoint that is
-        // rate-limiting us. Neither can succeed: the answer is not about the bot.
-        //
-        // MEASURED 2026-11-22 against an always-busy origin (tools/stub_origin.mjs,
-        // FD_WP_API_BASE): ONE /api/download produced 7 `/resolve-file` calls across
-        // four bots and took **20.0 s** to answer 503 Ã¢â‚¬â€ and the walk had not
-        // finished the pool. Breaking here leaves the caller's existing
-        // `503 ORIGIN_BUSY + Retry-After` answer, ~5 s sooner, with 2 calls.
+        // Once one bot quotes a wait no other bot can succeed either, so stop
+        // the race instead of letting the rest of the pool hammer the endpoint.
         if busy {
-            break;
+            return last;
         }
     }
     last

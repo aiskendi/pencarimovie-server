@@ -227,11 +227,10 @@ fn file_size_of(v: &Value) -> u64 {
 
 pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
     // 2026-12-19: the origin's src_message_id is seeded as a read anchor at the end
-    // of this function. grammers' getMessages for a private chat needs only the
-    // message id (a peer is not required), so the earlier "not an anchor" rule —
+    // of this function. grammers getMessages for a private chat needs only the
+    // message id (a peer is not required), so the earlier "not an anchor" rule -
     // written when the origin-named message declined on a peer this session did not
-    // hold — left every stale-reference refresh with 
-o_anchor_for_this_pair.
+    // hold - left every stale-reference refresh with no_anchor_for_this_pair.
     // read_target()/mint::resend() still write their own (stronger) anchors.
     let _ = (short_code, bot_id, data);
     if !has_id(data) {

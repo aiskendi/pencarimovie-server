@@ -174,6 +174,26 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
 const PREFLIGHT_HARD_CAP_SECS: u64 = 16;    // 2026-11-30: 8 -> 16. A cold relay mint measured 12-20 s tonight, so an 8 s ceiling GUARANTEED `503 ORIGIN_BUSY` for exactly the codes the origin was still working on. 16 covers the common case and stays under the 30 s router limit.
 
+// Desktop (no PaaS router in front) pre-flight budgets.
+//
+// MEASURED 2026-12-18 on the Windows client over a slow uplink: the cold 512 KB
+// prime part needed 8-20 s, so the 12 s window + 3 s retry + 16 s hard cap
+// answered `503 Telegram did not return the data in time` (UPSTREAM_STALL) for
+// files the VPS client streamed at 3-20 MB/s. The same ladder, with room for a
+// slow wire, is used only off-PaaS: the 30 s router bound above is unchanged.
+const PREFLIGHT_BUDGET_SECS_DESKTOP: u64 = 60;
+const PREFLIGHT_HARD_CAP_SECS_DESKTOP: u64 = 45;
+const PRIME_GATE_WAIT_SECS_DESKTOP: u64 = 20;
+const PRIME_GATE_RETRY_WAIT_SECS_DESKTOP: u64 = 15;
+
+fn preflight_budget_secs() -> u64 {
+    if crate::paas_env_present() { PREFLIGHT_BUDGET_SECS } else { PREFLIGHT_BUDGET_SECS_DESKTOP }
+}
+
+fn preflight_hard_cap_secs() -> u64 {
+    if crate::paas_env_present() { PREFLIGHT_HARD_CAP_SECS } else { PREFLIGHT_HARD_CAP_SECS_DESKTOP }
+}
+
 /// How long the first byte WAITS for a retryable origin condition instead of
 /// answering the player with a hard 503.
 ///
@@ -1206,7 +1226,18 @@ fn prime_gate_wait_secs() -> u64 {
     if crate::paas_env_present() {
         PRIME_GATE_WAIT_SECS_PAAS
     } else {
-        PRIME_GATE_WAIT_SECS
+        PRIME_GATE_WAIT_SECS_DESKTOP
+    }
+}
+
+/// The window a STALLED prime gets to retry with. PaaS keeps the short retry
+/// (the router's 30 s); desktop gets a full, patient window so a slow wire is
+/// not refused just because the first window was not long enough.
+fn prime_retry_wait_secs() -> u64 {
+    if crate::paas_env_present() {
+        PRIME_GATE_RETRY_WAIT_SECS
+    } else {
+        PRIME_GATE_RETRY_WAIT_SECS_DESKTOP
     }
 }
 
@@ -4761,7 +4792,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // Budget measured from REQUEST start and never past the pre-flight hard cap.
         // The walkthrough measured a 51.87 s answer because the window used to start
         // after the resolve AND a transparent retry restarted the whole handler.
-        let hard = started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
+        let hard = started + std::time::Duration::from_secs(preflight_hard_cap_secs());
         let patient_until = (std::time::Instant::now()
             + std::time::Duration::from_secs(PREFLIGHT_PATIENT_SECS))
         .min(hard);
@@ -5311,7 +5342,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let _preflight_activity = ActivityGuard::new(&ACTIVE_PREFLIGHTS);
     let preflight_started = std::time::Instant::now();
     let mut preflight_deadline =
-        preflight_started + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS);
+        preflight_started + std::time::Duration::from_secs(preflight_budget_secs());
     // The budget REFRESHES whenever an attempt earns a retry by making progress
     // (fresh `file_id`, or an alternate bot whose reference is valid), but never
     // past this hard cap.
@@ -5322,7 +5353,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // then returned a valid id, and the loop-top check compared against the
     // ORIGINAL 20 s deadline, broke out immediately, and the player got
     // `410 FILE_REFERENCE_EXPIRED` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â with a working reference sitting in `target`.
-    let hard_deadline = preflight_started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
+    let hard_deadline = preflight_started + std::time::Duration::from_secs(preflight_hard_cap_secs());
 
     // Prime with ONE chunk, never with `total`. `total` is the whole remaining
     // range, so a plain GET of a 4 GB file (which is what `<video>` sends on
@@ -5348,7 +5379,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let mut stall_streak = 0u32;
     // One bot means `pick_slot()` has nowhere to rotate to, which is the install
     // that burned nine 12 s windows on one stall (measured: `pool_size: 1`).
-    let one_bot_pool = candidates.len() <= 1;
+    let _one_bot_pool = candidates.len() <= 1;
     // The plugin's own `retry_after` when its relay refused to mint a fresh
     // reference. Carried to the give-up branch so the client gets a 503 it can
     // act on instead of a 500 that reads as "this track is broken".
@@ -5359,7 +5390,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         if std::time::Instant::now() >= preflight_deadline {
             log(
                 "pre-flight budget exhausted - giving up before the client has data",
-                &serde_json::json!({"short_code": short_code, "attempt": attempt, "budget_s": PREFLIGHT_BUDGET_SECS}),
+                &serde_json::json!({"short_code": short_code, "attempt": attempt, "budget_s": preflight_budget_secs()}),
             );
             break;
         }
@@ -5510,7 +5541,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // Capped so a pathological value cannot park the request.
                     let next_wait = match last_err.as_ref().and_then(|e| e.flood_wait) {
                         Some(secs) => secs.clamp(1, 30),
-                        None if stalled_part && !one_bot_pool => prime_gate_wait_secs(),
+                        None if stalled_part => prime_retry_wait_secs(),
                         None => PRIME_GATE_RETRY_WAIT_SECS,
                     };
                     log(
@@ -5627,7 +5658,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         // Progress: give the retry that uses this new reference
                         // its own window (bounded by the hard cap).
                         preflight_deadline = (std::time::Instant::now()
-                            + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS))
+                            + std::time::Duration::from_secs(preflight_budget_secs()))
                             .min(hard_deadline);
                         continue;
                     }
@@ -5736,7 +5767,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // gets its own window (bounded by the hard cap) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â same rule as
                     // the reference-expiry path above.
                     preflight_deadline = (std::time::Instant::now()
-                        + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS))
+                        + std::time::Duration::from_secs(preflight_budget_secs()))
                         .min(hard_deadline);
                 }
             }

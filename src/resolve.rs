@@ -2012,8 +2012,9 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
 /// Give every LANE bot its own row for the codes of a list, in parallel (four lanes
 /// in flight at once).
 ///
-/// Returns `(lanes_warmed, codes_resolved)`. Skips the primary (the caller already
-/// warmed it) and any code this process already holds a full resolve for.
+/// Returns `(lanes_warmed, codes_resolved)`. The primary is a target like any
+/// other (first in `lane_warm_targets`); there is no separate primary pass. Any
+/// code this process already holds a full resolve for is skipped per bot.
 ///
 /// ONE batch request per lane, not one `/resolve-file` relay per (code, lane).
 /// The relay form was measured at 15 s per code with a 250 ms gap between them,
@@ -2029,7 +2030,7 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
         return (0, 0);
     }
     let targets = lane_warm_targets(primary);
-    if targets.len() < 2 {
+    if targets.is_empty() {
         return (0, 0);
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -2044,11 +2045,11 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     if wanted.is_empty() {
         return (0, 0);
     }
-    // Every lane bot except the primary, minus the ones already retired. Each gets
-    // the codes it neither has cached nor was just proven to miss.
+    // Every target (the primary first, then every lane bot with a session), minus
+    // the ones already retired. Each gets the codes it neither has cached nor was
+    // just proven to miss.
     let jobs: Vec<(String, Vec<String>)> = targets
         .iter()
-        .skip(1)
         .filter(|bot| !crate::session::is_bot_dead(bot))
         .filter_map(|bot| {
             let missing: Vec<String> = wanted
@@ -2083,6 +2084,17 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     for (bot, code_count, res) in results {
         lanes += 1;
         warmed += res.resolved;
+        // ONLY a proven absence suppresses a retry (per bot). A code the origin
+        // merely QUEUED is in flight and must stay retryable.
+        for code in &res.failed_codes {
+            cache::put(
+                "resolve_miss",
+                &miss_key(code, &bot),
+                &serde_json::json!(1),
+                RESOLVE_MISS_TTL,
+                0,
+            );
+        }
         log(
             "lane warm batch",
             &serde_json::json!({
@@ -2139,27 +2151,43 @@ pub fn prewarm_streams_batch_limited(
     if effective.is_empty() {
         return 0;
     }
-    // Kept whole for the lane pass below: the loop consumes `codes`.
-    let all_codes: Vec<String> = codes.clone();
-    let mut missing: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for c in codes {
-        let c = c.trim().to_string();
-        if c.is_empty() || !seen.insert(c.clone()) {
-            continue;
-        }
-        match resolve_shortcode_cached(&c, &effective) {
-            Some(v) if has_id(&v) => {}
-            _ => {
-                // A code the origin just refused is not worth another attempt yet.
-                if cache::get("resolve_miss", &miss_key(&c, &effective)).is_some() {
-                    continue;
-                }
-                missing.push(c)
-            }
-        }
+    // The whole code set, deduped: the pass below runs over EVERY target (the
+    // primary first, then each lane bot with a session) in one fan-out.
+    let all_codes: Vec<String> = {
+        let mut seen: HashSet<String> = HashSet::new();
+        codes
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+            .collect()
+    };
+    if all_codes.is_empty() {
+        return 0;
     }
-    if missing.is_empty() {
+    // What is still cold for the PRIMARY (the list's own bot): kept for the return
+    // value and the log. Every target gets the same question asked per bot inside
+    // `warm_lane_bots`.
+    let missing: Vec<String> = all_codes
+        .iter()
+        .filter(|c| match resolve_shortcode_cached(c, &effective) {
+            Some(v) if has_id(&v) => false,
+            // A code the origin just refused is not worth another attempt yet.
+            _ => cache::get("resolve_miss", &miss_key(c, &effective)).is_none(),
+        })
+        .cloned()
+        .collect();
+    let targets = lane_warm_targets(&effective);
+    let any_missing = !missing.is_empty()
+        || targets
+            .iter()
+            .filter(|bot| !crate::session::is_bot_dead(bot))
+            .any(|bot| {
+                all_codes.iter().any(|c| {
+                    resolve_shortcode_cached(c, bot).is_none()
+                        && cache::get("resolve_miss", &miss_key(c, bot)).is_none()
+                })
+            });
+    if !any_missing {
         return 0;
     }
     // The `limit` argument no longer truncates the code set.
@@ -2206,7 +2234,8 @@ pub fn prewarm_streams_batch_limited(
     let ctx = context.to_string();
     log(
         "prewarm streams batch",
-        &serde_json::json!({"context": ctx, "missing": n, "bot_id": effective}),
+        &serde_json::json!({"context": ctx, "missing": n, "bot_id": effective,
+                            "targets": targets.len()}),
     );
     // Detached: the list goes back to the player now. `warmup_resolve_batch`
     // persists each hit, so the NEXT Play skips the resolve entirely.
@@ -2215,57 +2244,21 @@ pub fn prewarm_streams_batch_limited(
     // already parked every code it could not answer in its own paced queue, and a
     // relay here would contend with that drain for the same `tgfile_relay_lock`.
     tokio::spawn(async move {
-        let res = warmup_resolve_batch(&missing, &effective).await;
-        // ONLY a proven absence suppresses a retry. A code the origin merely
-        // QUEUED ("Deferred (warmup paced)" / "Enqueued for background warmup") is
-        // in flight and must stay retryable Ã¢â‚¬â€ suppressing it for the miss TTL is
-        // how the one row a viewer taps stayed cold.
-        for code in &res.failed_codes {
-            cache::put(
-                "resolve_miss",
-                &miss_key(code, &effective),
-                &serde_json::json!(1),
-                RESOLVE_MISS_TTL,
-                0,
-            );
-        }
-        // `suppressed_for_secs` is only meaningful when something was actually
-        // suppressed. Reporting it unconditionally made a wholly-queued pass read
-        // as "5 codes suppressed for 60 s" when in fact ZERO were Ã¢â‚¬â€ the exact
-        // misreading that hid the queued-vs-missing bug in the first place.
-        let ctx_label = ctx.clone();
-        let mut ctx = serde_json::json!({
-            "context": ctx,
-            "resolved": res.resolved,
-            "queued": res.pending,
-            "failed": res.failed,
-        });
-        if res.failed > 0 {
-            ctx["suppressed_for_secs"] = serde_json::json!(RESOLVE_MISS_TTL);
-        }
-        log("prewarm streams batch finished", &ctx);
-
-        // Then the LANE bots. The pass above warmed the bot that rendered the
-        // list; every lane bot still has no row for these codes, so its first
-        // Play mint exceeds the body's 6 s lane-setup window and the lane is
-        // dropped (`wanted: 6`, `lanes: 1`, 8.3 s TTFB Ã¢â‚¬â€ measured). This is the
-        // only place the work can happen: the origin's own warm queue is a
-        // disabled service, and its batch endpoint warms a single bot_id.
-        let targets = lane_warm_targets(&effective);
-        if targets.len() > 1 {
-            let t0 = std::time::Instant::now();
-            let (lanes, resolved) = warm_lane_bots(&all_codes, &effective).await;
-            log(
-                "prewarm spread over lane bots",
-                &serde_json::json!({
-                    "context": ctx_label,
-                    "lane_bots": targets.len() - 1,
-                    "lanes_warmed": lanes,
-                    "resolved": resolved,
-                    "ms": t0.elapsed().as_millis() as u64,
-                }),
-            );
-        }
+        // ONE fan-out over every target (primary + lanes): one `/resolve-files`
+        // batch per bot, four in flight. There is no separate primary pass; the
+        // primary is simply the first target `lane_warm_targets` returns.
+        let t0 = std::time::Instant::now();
+        let (lanes, resolved) = warm_lane_bots(&all_codes, &effective).await;
+        log(
+            "prewarm streams batch finished",
+            &serde_json::json!({
+                "context": ctx,
+                "targets": targets.len(),
+                "lanes_warmed": lanes,
+                "resolved": resolved,
+                "ms": t0.elapsed().as_millis() as u64,
+            }),
+        );
     });
     n
 }

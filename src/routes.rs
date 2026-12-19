@@ -2508,16 +2508,7 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
             // and often a 45 s breaker arm (measured 2026-11-30). The batch lane
             // queues the miss in the origin's own paced drain, so a tap a few
             // seconds later finds a stored row instead of a relay.
-            {
-                let codes: Vec<String> = tracks
-                    .iter()
-                    .map(|t| str_at(t, "id"))
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                if !codes.is_empty() {
-                    crate::resolve::prewarm_streams_batch(codes, &get_bot_id(), "music");
-                }
-            }
+            prewarm_music_tracks(&tracks, "music");
             // Aggregations come from the SAME answered rows, so a search result
             // and the Artists/Albums rows can never disagree about a name.
             let artists = crate::music_addon::search_artists(&tracks, 20);
@@ -9397,6 +9388,27 @@ fn str_at(v: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// Warm the short codes of a music track list the same way the video stream
+/// list does (`prewarm_streams_batch`, context `"stream"`; here `"music"`):
+/// one `/resolve-files` batch for the primary bot, then one per pool LANE bot,
+/// four lanes in flight, so the next songs are warm for whichever lane the
+/// play lands on. Background and never blocks the answer; skipped while a
+/// stream is active (see `prewarm_streams_batch_limited`).
+fn prewarm_music_tracks(tracks: &[Value], context: &str) -> usize {
+    let mut codes: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in tracks {
+        let c = str_at(t, "id");
+        if !c.is_empty() && seen.insert(c.clone()) {
+            codes.push(c);
+        }
+    }
+    if codes.is_empty() {
+        return 0;
+    }
+    crate::resolve::prewarm_streams_batch(codes, &get_bot_id(), context)
+}
+
 /// The resolve ladder every stream shares, whatever the media is.
 ///
 /// There is no reason for music to resolve differently from a movie, and there
@@ -9854,6 +9866,7 @@ async fn eclipse_catalog(ctx: &ReqCtx, raw_id: &str) -> Response {
         // Legacy keyword catalogue: any other id is still a search, so a row
         // already installed keeps answering instead of turning into a 404.
         let tracks = local_artwork(&ctx.base_url, music_search(id, 100).await);
+        prewarm_music_tracks(&tracks, "music");
         let items: Vec<Value> = tracks
             .iter()
             .filter_map(crate::music_addon::track_item)
@@ -9877,6 +9890,9 @@ async fn eclipse_catalog(ctx: &ReqCtx, raw_id: &str) -> Response {
             .filter_map(crate::music_addon::track_item)
             .collect(),
     };
+    if matches!(row, "latest" | "lossless" | "hi_res") {
+        prewarm_music_tracks(&items, "music");
+    }
     let mut body = serde_json::json!({"items": items.clone()});
     if matches!(row, "latest" | "lossless" | "hi_res") {
         body["tracks"] = Value::Array(items);
@@ -9933,10 +9949,12 @@ async fn stremio_catalog(ctx: &ReqCtx, rest: &str) -> Response {
     };
     let sample = local_artwork(&ctx.base_url, sample);
     if row == "artists" {
+        prewarm_music_tracks(&sample, "music");
         let metas = crate::music_addon::stremio_artist_metas(&sample, 30);
         return stremio_json(200, &serde_json::json!({"metas": metas}), "no-store");
     }
     let picked = crate::music_addon::row_tracks(row, &sample, 100);
+    prewarm_music_tracks(&picked, "music");
     for track in &picked {
         let code = str_at(track, "id");
         if !code.is_empty() {
@@ -9970,6 +9988,7 @@ async fn stremio_meta_response(ctx: &ReqCtx, rest: &str) -> Response {
     }
     if let Some(name) = crate::music_addon::stremio_artist_name(id) {
         let tracks = local_artwork(&ctx.base_url, music_search(&name, 30).await);
+        prewarm_music_tracks(&tracks, "music");
         let meta = crate::music_addon::stremio_artist_meta(&name, &tracks);
         return stremio_json(200, &serde_json::json!({"meta": meta}), "no-store");
     }
@@ -10030,6 +10049,7 @@ async fn stremio_stream(ctx: &ReqCtx, rest: &str) -> Response {
         // An artist tile plays that artist's first matching track: Stremio has
         // no track-list page to browse, so one resolve is the whole surface.
         let tracks = music_search(&name, 30).await;
+        prewarm_music_tracks(&tracks, "music");
         let want = crate::matcher::fold_latin_accents(&name.to_lowercase());
         let Some(track) = tracks
             .iter()
@@ -10060,6 +10080,7 @@ async fn music_artist(ctx: &ReqCtx, raw_id: &str) -> Response {
         return music_not_found();
     };
     let tracks = local_artwork(&ctx.base_url, music_search(&name, 100).await);
+    prewarm_music_tracks(&tracks, "music");
     match crate::music_addon::artist_detail(id, &tracks) {
         Some(detail) => stremio_json(200, &detail, "no-store"),
         None => music_not_found(),
@@ -10079,6 +10100,7 @@ async fn music_album(ctx: &ReqCtx, raw_id: &str) -> Response {
         format!("{artist} {album}")
     };
     let tracks = local_artwork(&ctx.base_url, music_search(&query, 100).await);
+    prewarm_music_tracks(&tracks, "music");
     match crate::music_addon::album_detail(id, &tracks) {
         Some(detail) => stremio_json(200, &detail, "no-store"),
         None => music_not_found(),

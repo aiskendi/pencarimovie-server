@@ -712,12 +712,13 @@ const WP_STALE_GRACE: i64 = 21_600;
 /// exists.
 ///
 /// A stale copy is always better than a hang: the viewer is staring at an empty
-/// episode list. Measured on a real browse, `stream-files` for one episode timed
-/// out twice in a row — 15 s + 400 ms + 15 s — and only THEN fell back to the
-/// stale copy that was sitting in the cache the whole time. Three seconds covers
-/// a healthy origin by a wide margin (a warm call measures ~0.4-0.8 s) and turns
-/// the worst case for a known-but-slow title into 3 s instead of 30 s.
-const WP_STALE_BUDGET_S: u64 = 3;
+/// episode list. But too short a refresh budget pins the stale body forever: the
+/// cold `stream-files` title search takes 7-9 s, so the old 3 s budget timed out
+/// on every refresh and kept serving the pre-fix partial rows (13 items, no
+/// S01E01) long after the origin had the full list. 12 s lets the cold search
+/// finish while still bounding a known-but-slow title below the 15 s request
+/// budget.
+const WP_STALE_BUDGET_S: u64 = 12;
 
 /// How long the origin is treated as DOWN after a call that never completed.
 ///
@@ -864,7 +865,7 @@ fn needs_wp_retry(body: &Value) -> bool {
 ///     and paying it again only delays the stale answer.
 ///   • **The stale copy was consulted last.** It sat in the cache while the
 ///     request burned 30 s. When a stale copy exists the fresh attempt is now
-///     bounded by [`WP_STALE_BUDGET_S`], so the block is 3 s at worst.
+///     bounded by [`WP_STALE_BUDGET_S`].
 pub async fn cached_wp_json(url: &str, ttl: i64, timeout_secs: u64) -> Value {
     let url_owned = url.to_string();
     // Decided OUTSIDE the single-flight closure: whether a usable old copy exists
@@ -910,9 +911,11 @@ pub async fn cached_wp_json(url: &str, ttl: i64, timeout_secs: u64) -> Value {
                 &serde_json::json!({"url": url_owned, "budget_secs": budget}),
             );
         }
-        // Arm or clear the gate from the FINAL outcome, so the next request knows
-        // whether the origin is worth waiting on.
-        wp_note_status(status);
+        // The gate is armed/cleared inside `http_json_h_status()`: a timeout is
+        // slowness, not an outage, and must leave the gate alone. Calling
+        // `wp_note_status(status)` here armed it for 45 s on every stale-refresh
+        // timeout, so the next request failed fast before the slow fresh body
+        // could replace the stale partial rows.
         let cacheable = truthy_ok(&fresh);
         (fresh, cacheable)
     })

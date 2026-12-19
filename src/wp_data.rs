@@ -149,6 +149,12 @@ fn is_empty_payload(v: &Value) -> bool {
 /// [`crate::httpc::cached_wp_json`] — not from this number.
 pub const PER_EPISODE_SEARCH_TTL: i64 = 15;
 
+/// Stale-refresh budget for the stream-files title/episode search. A cold
+/// `/stream-files` query takes 7-10 s, so the 3 s default for `cached_wp_json`
+/// would time out on every refresh and keep serving a stale partial body (for
+/// example 13 rows from a pre-fix timeout, with no S01E01 rows).
+const STREAM_FILES_STALE_BUDGET_S: u64 = 12;
+
 /// `fd_fetch_stream_ajax()`: cache + single-flight + stale fallback, `bot_id` added
 /// when the caller did not supply one (the origin resolves files per bot, so a
 /// missing `bot_id` changes the answer, not just the cache key).
@@ -862,7 +868,13 @@ pub async fn stream_files_by_title(
         params.push(("id".to_string(), id.to_string()));
     }
     let url = query_add(rest_route("stream_files"), &params);
-    let res = httpc::cached_wp_json(&url, stream_ajax_ttl("stream_files"), 15).await;
+    let res = httpc::cached_wp_json_with_stale_budget(
+        &url,
+        stream_ajax_ttl("stream_files"),
+        15,
+        STREAM_FILES_STALE_BUDGET_S,
+    )
+    .await;
     let resolved_title = res
         .get("resolved_title")
         .and_then(|v| v.as_str())
@@ -893,7 +905,13 @@ pub async fn stream_files_by_title(
             fallback_params.push(("id".to_string(), id.to_string()));
         }
         let fallback_url = query_add(rest_route("stream_files"), &fallback_params);
-        let fallback_res = httpc::cached_wp_json(&fallback_url, stream_ajax_ttl("stream_files"), 15).await;
+        let fallback_res = httpc::cached_wp_json_with_stale_budget(
+            &fallback_url,
+            stream_ajax_ttl("stream_files"),
+            15,
+            STREAM_FILES_STALE_BUDGET_S,
+        )
+        .await;
         let fallback_items = rows_of(&fallback_res, &["items", "files"]);
         let fallback_files: Vec<WpFile> = fallback_items.iter().filter_map(wp_file_from).collect();
         if !fallback_files.is_empty() {
@@ -955,7 +973,13 @@ pub async fn stream_files_episode(
     // Going through `fetch_stream_ajax()` would unwrap `items` and lose `ok` —
     // which is the flag that stops the fallback ladder — plus `resolved_title`.
     let url = query_add(rest_route("stream_files"), &params);
-    let res = httpc::cached_wp_json(&url, PER_EPISODE_SEARCH_TTL, 15).await;
+    let res = httpc::cached_wp_json_with_stale_budget(
+        &url,
+        PER_EPISODE_SEARCH_TTL,
+        15,
+        STREAM_FILES_STALE_BUDGET_S,
+    )
+    .await;
     EpisodeFiles {
         ok: res.get("ok").is_some(),
         resolved_title: res

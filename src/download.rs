@@ -636,32 +636,62 @@ fn file_window_try(key: &str, body: bool) -> bool {
     }
 }
 
+// NEVER call `log()` while a `std::sync::Mutex` is held (2026-12-19).
+//
+// The whole server hung at 10:56:09: `file_window_reject()` logged from INSIDE
+// the `file_windows()` guard; `log()` writes stderr synchronously, and on
+// Windows a console window in selection mode (QuickEdit) BLOCKS that write. The
+// worker thread then sat holding the window mutex, every other task calling
+// `file_windows()` (every stream part) blocked its own runtime worker on that
+// mutex, and all workers were stuck — `/` and `/api/version` timed out, CPU 0,
+// the log stopped on that very line. Take the values under the guard, drop it,
+// then log.
 fn file_window_answer(bot_id: &str) {
-    if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
-        let before = w.limit();
-        let in_flight = w.in_flight;
-        w.on_answer();
-        if w.limit() != before {
-            log(
-                "part window grew",
-                &serde_json::json!({
-                    "bot_id": bot_id,
-                    "from": before,
-                    "to": w.limit(),
-                    "in_flight": in_flight,
-                }),
-            );
+    let grown = {
+        if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            let before = w.limit();
+            let in_flight = w.in_flight;
+            w.on_answer();
+            if w.limit() != before {
+                Some((before, w.limit(), in_flight))
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some((before, to, in_flight)) = grown {
+        log(
+            "part window grew",
+            &serde_json::json!({
+                "bot_id": bot_id,
+                "from": before,
+                "to": to,
+                "in_flight": in_flight,
+            }),
+        );
     }
 }
 
 fn file_window_reject(bot_id: &str) {
-    if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
-        let before = w.limit();
-        w.on_reject();
+    let halved = {
+        if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            let before = w.limit();
+            w.on_reject();
+            if w.limit() != before {
+                Some((before, w.limit()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((before, to)) = halved {
         log(
             "part window halved after a reject",
-            &serde_json::json!({"bot_id": bot_id, "from": before, "to": w.limit()}),
+            &serde_json::json!({"bot_id": bot_id, "from": before, "to": to}),
         );
     }
 }

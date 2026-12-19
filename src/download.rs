@@ -3664,6 +3664,18 @@ struct LaneIo {
     entry: std::sync::Arc<crate::telegram::BotEntry>,
     target: tokio::sync::RwLock<crate::telegram::DocTarget>,
     bot: String,
+    /// The file id the lane's current `target` was built from. Passed as `held`
+    /// to a mid-body refresh: the origin's plain answer is rejected only when it
+    /// equals the id the part actually used, so this has to move to every
+    /// refreshed id. It used to be the body's starting id, captured once, which
+    /// made the origin's stored (stale) id look "new" on every retry and kept
+    /// the ladder from ever reaching the `fresh=1` rung.
+    id: std::sync::RwLock<String>,
+    /// Consecutive refreshes that gave no NEW id (empty, or the very id the
+    /// part failed with). After LANE_REFRESH_FAIL_LIMIT the lane cools down so a
+    /// flood-waited fleet cannot spin one refresh+origin call per failed part.
+    refresh_fails: std::sync::atomic::AtomicU32,
+    refresh_cool_until_ms: std::sync::atomic::AtomicU64,
     /// Serialises mid-body refreshes on this lane, so N parts that all answer
     /// 400 collapse into ONE refresh and then all retry. With
     /// `--stream-prefetch 20` a dead reference fails a dozen parts in the same
@@ -3695,18 +3707,97 @@ const LANE_REFRESH_MAX: u32 = 32;
 /// Times one part may wait for a refresh and retry on the SAME lane.
 const LANE_REFRESH_RETRIES: u32 = 2;
 
+/// Refreshes without a NEW id before a lane cools down.
+const LANE_REFRESH_FAIL_LIMIT: u32 = 1;
+
+fn lane_refresh_cooldown_ms() -> u64 {
+    std::env::var("RR_LANE_REFRESH_COOLDOWN_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30_000)
+}
+
+fn now_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// True when `key` may log now (at most once per `every_ms`). Guards the noisy
+/// per-part/per-lane lines against a retry storm.
+fn log_allowed(key: &str, every_ms: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    let m = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = match m.lock() {
+        Ok(g) => g,
+        Err(_) => return true,
+    };
+    let now = std::time::Instant::now();
+    match g.get(key) {
+        Some(t) if now.duration_since(*t).as_millis() < every_ms as u128 => false,
+        _ => {
+            g.insert(key.to_string(), now);
+            true
+        }
+    }
+}
+
 impl LaneIo {
+    fn refresh_in_cooldown(&self) -> bool {
+        let until = self
+            .refresh_cool_until_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        until != 0 && now_ms() < until
+    }
+
+    /// Record a refresh that produced nothing new (empty or the same id).
+    fn refresh_failed(&self, bot: &str, why: &str) {
+        let n = self
+            .refresh_fails
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if n >= LANE_REFRESH_FAIL_LIMIT {
+            let cooldown = lane_refresh_cooldown_ms();
+            self.refresh_cool_until_ms.store(
+                now_ms() + cooldown,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            log(
+                "lane refresh cooling down",
+                &serde_json::json!({
+                    "api_id": self.lane.api_id,
+                    "bot_id": bot,
+                    "why": why,
+                    "failed": n,
+                    "cooldown_ms": cooldown,
+                }),
+            );
+        }
+    }
+
+    fn refresh_ok(&self) {
+        self.refresh_fails
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.refresh_cool_until_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn new(
         lane: std::sync::Arc<crate::lanes::Lane>,
         entry: std::sync::Arc<crate::telegram::BotEntry>,
         target: crate::telegram::DocTarget,
         bot: String,
+        id: String,
     ) -> Self {
         Self {
             lane,
             entry,
             target: tokio::sync::RwLock::new(target),
             bot,
+            id: std::sync::RwLock::new(id),
+            refresh_fails: std::sync::atomic::AtomicU32::new(0),
+            refresh_cool_until_ms: std::sync::atomic::AtomicU64::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
             generation: std::sync::atomic::AtomicU32::new(0),
             refreshes: std::sync::atomic::AtomicU32::new(0),
@@ -4203,7 +4294,7 @@ async fn lane_io_for(
         "lane reference minted for this body",
         &serde_json::json!({"api_id": lane.api_id, "bot_id": bot}),
     );
-    Some(LaneIo::new(lane, entry, target, bot))
+    Some(LaneIo::new(lane, entry, target, bot, current_id))
 }
 
 /// One selected lane for a body. The lane that already served the preflight
@@ -4219,9 +4310,16 @@ async fn body_lane(
     primary_bot: String,
     primary_entry: std::sync::Arc<crate::telegram::BotEntry>,
     primary_target: crate::telegram::DocTarget,
+    primary_id: String,
 ) -> Option<LaneIo> {
     if lane.api_id == primary_api_id && !primary_bot.is_empty() {
-        return Some(LaneIo::new(lane, primary_entry, primary_target, primary_bot));
+        return Some(LaneIo::new(
+            lane,
+            primary_entry,
+            primary_target,
+            primary_bot,
+            primary_id,
+        ));
     }
     lane_io_for(lane, &short_code, size, &held).await
 }
@@ -6295,6 +6393,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // time it spent serving the body's first byte.
                 let mut preminted: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
                     lane_premint.drain().collect();
+                let persist_id_for_lanes = persist_id.clone();
                 let futures = selected.into_iter().map(|lane| {
                     let pre = preminted.remove(&lane.api_id);
                     let code = short_code_for_task.clone();
@@ -6302,6 +6401,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     let bot = bot_for_task.clone();
                     let entry = entry_for_task.clone();
                     let target = target_for_task.clone();
+                    let persist_id_for_lanes = persist_id_for_lanes.clone();
                     async move {
                         // No timeout here: the body start waits only the short grace
                         // below, and a lane that finishes later joins the live set.
@@ -6317,6 +6417,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                             bot,
                             entry,
                             target,
+                            persist_id_for_lanes,
                         )
                         .await
                     }
@@ -6416,13 +6517,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 entry_for_task.clone(),
                 target_for_task.clone(),
                 bot_for_task.clone(),
+                persist_id.clone(),
             ));
             if let Ok(mut w) = body_lanes.write() {
                 w.push(io);
             }
         }
-        // The body's starting id, for the mid-body local re-send (CHANGE 1).
-        let held_for_body = persist_id.clone();
         // The id that actually worked gets persisted (whichever lane refreshed
         // last is the one that proved a live reference).
         let refreshed_id: std::sync::Arc<std::sync::Mutex<Option<String>>> =
@@ -6433,7 +6533,6 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             let lanes = body_lanes.clone();
             let refreshed_id = refreshed_id.clone();
             let code_for_refresh = short_code_for_task.clone();
-            let held_for_refresh = held_for_body.clone();
             let size_for_refresh = file_size_for_task;
             async move {
                 // ONE BLINK MUST NOT KILL THE TRACK.
@@ -6541,18 +6640,30 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                 if !is_local_queue_error(&e.message) {
                                     io.lane.stats.record_fail(&e.message);
                                 }
-                                log(
-                                    "download lane part failed",
-                                    &serde_json::json!({
-                                        "api_id": io.lane.api_id,
-                                        "bot_id": io.bot,
-                                        "pos": p,
-                                        "error": e.message,
-                                        "file_reference": e.file_reference,
-                                        "transport": e.transport,
-                                        "flood_wait": e.flood_wait,
-                                    }),
-                                );
+                                let fail_kind = e
+                                    .message
+                                    .split('(')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if log_allowed(
+                                    &format!("lane_part_failed:{}:{}", io.bot, fail_kind),
+                                    3000,
+                                ) {
+                                    log(
+                                        "download lane part failed",
+                                        &serde_json::json!({
+                                            "api_id": io.lane.api_id,
+                                            "bot_id": io.bot,
+                                            "pos": p,
+                                            "error": e.message,
+                                            "file_reference": e.file_reference,
+                                            "transport": e.transport,
+                                            "flood_wait": e.flood_wait,
+                                        }),
+                                    );
+                                }
                                 // A DEAD REFERENCE MID-BODY IS RECOVERABLE: that
                                 // lane refreshes its OWN id and retries ITS part.
                                 //
@@ -6572,13 +6683,20 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                     )
                                     .await;
                                     match refresh_guard {
-                                        Err(_) => log(
-                                            "lane refresh is slow - failing this part over",
-                                            &serde_json::json!({
-                                                "api_id": io.lane.api_id,
-                                                "pos": p,
-                                            }),
-                                        ),
+                                        Err(_) => {
+                                            if log_allowed(
+                                                &format!("lane_refresh_slow:{}", io.lane.api_id),
+                                                3000,
+                                            ) {
+                                                log(
+                                                    "lane refresh is slow - failing this part over",
+                                                    &serde_json::json!({
+                                                        "api_id": io.lane.api_id,
+                                                        "pos": p,
+                                                    }),
+                                                );
+                                            }
+                                        }
                                         Ok(_refresh_guard) => {
                                         if io.generation.load(std::sync::atomic::Ordering::Relaxed)
                                             != generation
@@ -6586,6 +6704,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                             // Someone else refreshed while this
                                             // part waited for the lock.
                                             refreshed_now = true;
+                                        } else if io.refresh_in_cooldown() {
+                                            // The lane kept handing back a dead id;
+                                            // skip the refresh (and its origin call)
+                                            // until the cooldown clears, so parts fail
+                                            // over instead of spinning per part.
                                         } else if io
                                             .refreshes
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -6603,18 +6726,23 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                             // never reads the 10 s memo, which can
                                             // hand back the reference that just
                                             // died).
+                                            let held_now =
+                                                io.id.read().map(|g| g.clone()).unwrap_or_default();
                                             let new_id = refresh_lane_id(
                                                 &code_for_refresh,
                                                 &io.bot,
-                                                held_for_refresh.as_str(),
+                                                held_now.as_str(),
                                             )
                                             .await;
-                                            if !new_id.is_empty() {
+                                            if !new_id.is_empty() && new_id != held_now {
                                                 if let Ok(t) = crate::telegram::prepare_file_target(
                                                     &new_id,
                                                     size_for_refresh,
                                                 ) {
                                                     *io.target.write().await = t;
+                                                    if let Ok(mut cur) = io.id.write() {
+                                                        *cur = new_id.clone();
+                                                    }
                                                     io.generation.fetch_add(
                                                         1,
                                                         std::sync::atomic::Ordering::Relaxed,
@@ -6622,6 +6750,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                     if let Ok(mut slot) = refreshed_id.lock() {
                                                         *slot = Some(new_id);
                                                     }
+                                                    io.refresh_ok();
                                                     refreshed_now = true;
                                                     log(
                                                         "download stream refreshed a lane's file reference mid-body",
@@ -6632,6 +6761,19 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                         }),
                                                     );
                                                 }
+                                            } else {
+                                                // Same id (the origin's stored row) or
+                                                // no id: the refresh bought nothing.
+                                                // Do NOT bump the generation and retry
+                                                // this part on the same lane.
+                                                io.refresh_failed(
+                                                    &io.bot,
+                                                    if new_id.is_empty() {
+                                                        "no_id"
+                                                    } else {
+                                                        "same_id"
+                                                    },
+                                                );
                                             }
                                         }
                                         }
@@ -6703,7 +6845,16 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                 attempt += 1;
                                 let retryable =
                                     e.transport || e.message.starts_with(GATE_BUSY_PREFIX);
-                                if retryable && attempt < BODY_WINDOW_ATTEMPTS {
+                                // No lane left that could serve this part: every
+                                // lane is cooling (flood) or in its refresh
+                                // cooldown. Retrying only queues another 10 s part
+                                // slot and floods the log, so fail the part NOW and
+                                // let the body abort instead of spinning.
+                                let any_lane_usable = lanes_now.iter().any(|l| {
+                                    !l.refresh_in_cooldown()
+                                        && l.lane.stats.cooling_remaining() <= 0
+                                });
+                                if retryable && attempt < BODY_WINDOW_ATTEMPTS && any_lane_usable {
                                     log(
                                         "download stream retrying a window",
                                         &serde_json::json!({
@@ -6740,6 +6891,17 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
 
         futures_util::pin_mut!(stream);
         let body_started = std::time::Instant::now();
+        // STALL GUARD (2026-12-19): a flood-waited fleet made one 4.19 GB
+        // tail-range body block for 60 s and spin hundreds of window retries
+        // (each queuing a part slot for 10 s) with zero bytes sent. A body that
+        // waits RR_STREAM_STALL_MS (default 20 s) for the next part is aborted
+        // instead of retrying forever; the request ends, the player retries once,
+        // and the client log is not flooded.
+        let stall_ms: u64 = std::env::var("RR_STREAM_STALL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20_000);
+        let stall = std::time::Duration::from_millis(stall_ms.max(1_000));
         loop {
             // A seek or a closed tab drops the receiver. Detecting it only when
             // the next PART is ready to send means up to `stream_prefetch()` parts
@@ -6754,7 +6916,21 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             if tx.is_closed() {
                 return;
             }
-            let Some((index, result)) = stream.next().await else {
+            let next = tokio::time::timeout(stall, stream.next()).await;
+            let Some((index, result)) = (match next {
+                Ok(v) => v,
+                Err(_) => {
+                    log(
+                        "download stream stalled without bytes - aborting",
+                        &serde_json::json!({
+                            "short_code": short_code_for_task,
+                            "bytes_sent": total.saturating_sub(remaining),
+                            "stall_ms": stall_ms,
+                        }),
+                    );
+                    return;
+                }
+            }) else {
                 break;
             };
             let data = match result {

@@ -768,6 +768,13 @@ fn refresh_rungs(
 ) -> Vec<Refresh> {
     let minted = crate::mint::live(short_code, bot_id);
     let held = held.map(str::trim).filter(|s| !s.is_empty());
+    // A `FLOOD_WAIT` on THIS bot's account parks its `messages.sendMedia` for
+    // hours. The local rungs are exactly that send, so they are skipped: only
+    // the read and the origin's `fresh=1` can still produce a live reference
+    // (the origin mints through its OWN accounts and answers a message the read
+    // rung rebuilds without any send).
+    let suppressed = crate::mint::suppress_remaining(bot_id) > 0
+        || crate::session::flood_remaining_for(bot_id) > 0;
     let mut out: Vec<Refresh> = Vec::with_capacity(4);
     // READ FIRST (2026-11-30). The refused reference is usually on a file this client
     // sent itself, and that message is still in the bot's own history: reading it back
@@ -779,18 +786,29 @@ fn refresh_rungs(
         out.push(Refresh::Read(id.to_string()));
     }
     if let Some(id) = &minted {
-        out.push(Refresh::Local(id.clone(), "minted_id"));
+        if !suppressed {
+            out.push(Refresh::Local(id.clone(), "minted_id"));
+        }
     }
     if origin_up {
         // ONE plain rung, then the regenerate rung. The plain call is the cheap half
         // for a WARM code (~50 ms) and also the cold half (it mints inline), so it no
         // longer needs a `cache_only` twin in front of it; only a code whose stored
         // row is the reference Telegram just refused needs `fresh=1` to be re-minted.
-        out.push(Refresh::OriginPlain);
-        out.push(Refresh::OriginFresh);
+        //
+        // With this bot's send parked, `fresh=1` goes FIRST: the plain answer is the
+        // stored row (the reference just refused), and `fresh=1` is the only origin
+        // rung that mints a NEW id/message through the origin's own accounts.
+        if suppressed {
+            out.push(Refresh::OriginFresh);
+            out.push(Refresh::OriginPlain);
+        } else {
+            out.push(Refresh::OriginPlain);
+            out.push(Refresh::OriginFresh);
+        }
     }
     if let Some(id) = held {
-        if minted.as_deref() != Some(id) {
+        if !suppressed && minted.as_deref() != Some(id) {
             out.push(Refresh::Local(id.to_string(), "caller_id"));
         }
     }
@@ -1126,8 +1144,15 @@ async fn refresh_before_origin(
                         .map(|k| jstr(&body, k))
                         .find(|s| !s.is_empty())
                         .unwrap_or_default();
-                    if let Some(new_id) = one_local(short_code, bot, &id, "fresh_id").await {
-                        return Some(id_body(short_code, bot, &new_id));
+                    // A suppressed bot cannot send: the response already carries the
+                    // reference rebuilt by `renew_from_message` when the origin named
+                    // a readable message, so spend no `messages.sendMedia` here.
+                    let suppressed = crate::mint::suppress_remaining(bot) > 0
+                        || crate::session::flood_remaining_for(bot) > 0;
+                    if !suppressed {
+                        if let Some(new_id) = one_local(short_code, bot, &id, "fresh_id").await {
+                            return Some(id_body(short_code, bot, &new_id));
+                        }
                     }
                     // The send was refused: the origin's id is still worth more
                     // than nothing, and the caller's own refresh can retry it.

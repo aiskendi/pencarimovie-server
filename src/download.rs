@@ -3875,7 +3875,9 @@ async fn origin_lane_id(short_code: &str, bot: &str, held: &str, forced: bool) -
         );
         resolve_shortcode_fresh_from(short_code, bot, Some(held)).await
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(8), fut).await {
+    // fresh=1 can run the origin's walk (up to 20 s); the 8 s cap would cut it off.
+    let budget = if forced { 30 } else { 8 };
+    match tokio::time::timeout(std::time::Duration::from_secs(budget), fut).await {
         Ok(v) => id_of(&v),
         Err(_) => {
             log(
@@ -3942,6 +3944,19 @@ async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<Strin
             }
         }
     }
+    // GUARD `messages.sendMedia`: a bot whose mint is parked by a FLOOD_WAIT
+    // cannot send (the send is refused before it reaches Telegram). Keep the
+    // origin's id instead of spending the call; the next refresh rung asks
+    // `fresh=1` again.
+    if crate::mint::suppress_remaining(bot) > 0
+        || crate::session::flood_remaining_for(bot) > 0
+    {
+        log(
+            "lane mint skipped - bot flood-waited, keeping the origin's id",
+            &serde_json::json!({"bot_id": bot, "short_code": short_code}),
+        );
+        return Some(raw);
+    }
     match send_lane_id(short_code, bot, &raw).await {
         Some(ours) => Some(ours),
         None => {
@@ -3967,10 +3982,18 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     // else changes, which is the shape of a fixed sequence of 6 s timeouts. These
     // four lines say which rung owns the time instead of guessing again.
     let pm_t0 = std::time::Instant::now();
+    // A bot whose `messages.sendMedia` is parked by a FLOOD_WAIT cannot mint:
+    // the cached/local id rungs are all the send path, so with the bot parked
+    // they are skipped and the origin's `fresh=1` (its own accounts) is the rung
+    // that produces the new reference, which the read rung then makes ours.
+    let suppressed = crate::mint::suppress_remaining(bot) > 0
+        || crate::session::flood_remaining_for(bot) > 0;
     if let Some(id) = crate::mint::live(short_code, bot) {
-        // Warmest possible: an id this bot already minted in this process.
-        log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
-        return id;
+        if !suppressed {
+            // Warmest possible: an id this bot already minted in this process.
+            log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
+            return id;
+        }
     }
     // THE TWO ORIGIN RUNGS RUN CONCURRENTLY (2026-11-30).
     //
@@ -4002,10 +4025,14 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
         futures_util::stream::FuturesUnordered::new();
     {
         let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
+        let forced = suppressed;
         pm_rungs.push(Box::pin(async move {
             match tokio::time::timeout(
-                std::time::Duration::from_millis(700),   // a stored row answers in 250-320 ms; waiting 2 s for a miss cost ~1.3 s per cold tap
-                origin_lane_id(&sc, &b, &h, false),
+                std::time::Duration::from_millis(if forced { 20_000 } else { 700 }),
+                // Parked send: `force=1&nocache=1` -> the refresh ladder, which
+                // asks `fresh=1` FIRST (see `refresh_rungs`) and mints through the
+                // origin's accounts. Not parked: the cheap stored row.
+                origin_lane_id(&sc, &b, &h, forced),
             )
             .await
             {
@@ -4073,6 +4100,14 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     // LAST RUNG: one local send with the body's own id. Without it a cold code
     // answered 503 at 14.0 s instead of 206: the origin had not minted, so this is
     // the only remaining source. 6 s is a better price than no first byte.
+    // A FLOOD_WAIT-parked bot cannot send at all: skip the call.
+    if suppressed {
+        log(
+            "mint_lane resend skipped - bot flood-waited",
+            &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}),
+        );
+        return String::new();
+    }
     let last = crate::mint::resend(short_code, bot, held, "lane").await;
     log("mint_lane resend", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64, "got": last.is_some()}));
     last.unwrap_or_default()

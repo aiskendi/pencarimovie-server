@@ -100,6 +100,14 @@ fn suppressed_until(bot_id: &str) -> i64 {
     }
 }
 
+/// Seconds this bot's `messages.sendMedia` mint is still parked by a
+/// `FLOOD_WAIT` (0 = usable). While it is parked a send is refused by this
+/// process before it reaches Telegram; the caller must skip the local mint rungs
+/// and let the origin's `fresh=1` (its own accounts) produce the new reference.
+pub fn suppress_remaining(bot_id: &str) -> i64 {
+    (suppressed_until(bot_id) - crate::storage::now()).max(0)
+}
+
 fn suppress_for(bot_id: &str, until: i64) {    let key = bot_id.trim().to_string();
     if key.is_empty() {
         return;

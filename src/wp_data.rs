@@ -534,42 +534,6 @@ pub async fn trending_keywords() -> Vec<(String, u64)> {
     list
 }
 
-/// `GET {WP_API_BASE}/lookup-id?prefix=imdb&title=…&year=…` — a Manticore title
-/// match over `media_ids_idx.title`.
-///
-/// The title MUST be stripped of decorations first (bullet separator, year,
-/// trailing type word) or the literal phrase match can never hit — the exact bug
-/// documented for `fd_find_imdb_id_for_title()` ("Veil of Shadows 2026 • TvSeries").
-pub async fn lookup_imdb_by_title(title: &str, year: &str) -> String {
-    let clean = crate::matcher::strip_title_decorations(title);
-    if clean.is_empty() {
-        return String::new();
-    }
-    let mut params = vec![
-        ("prefix".to_string(), "imdb".to_string()),
-        ("title".to_string(), clean),
-    ];
-    if !year.is_empty() {
-        params.push(("year".to_string(), year.to_string()));
-    }
-    let url = query_add(rest_route("lookup_id"), &params);
-    let row = unwrap_data(&httpc::http_json(&url, &[], "GET", 8).await);
-    let id = row
-        .get("imdb_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !id.is_empty() {
-        return id;
-    }
-    row.get("imdb")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
 /// `GET {WP_API_BASE}/lookup-id?prefix=…&id=…` — the local `media_ids_idx` row.
 ///
 /// Cached, INCLUDING the miss. This sits on the critical path of every external

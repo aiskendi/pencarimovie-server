@@ -6526,10 +6526,10 @@ fn default_catalog_settings() -> Value {
         "enabled_types": {"movie": true, "series": true, "other": true},
         "enabled_catalogs": default_enabled_catalogs(),
         "upstream_enabled": true,
-        // Fresh installs ship with the PHP's two defaults (AIOMetadata for
-        // catalog/meta, OpenSubtitles v3 for subtitles). `upstream_enabled` is
-        // the single master switch; the stored list is kept when it is off, so
-        // turning it back on restores everything without re-adding URLs.
+        // Fresh installs ship with AIOMetadata only. The built-in OpenSubtitles v3
+        // subtitle addon was removed; `upstream_enabled` is the single master switch
+        // and the stored list is kept when it is off, so turning it back on restores
+        // the configured upstreams without re-adding URLs.
         "upstream_manifests": upstream::default_manifests(),
         // Operator-managed music upstreams: the addons `backfill` fills a missing
         // track from. Each entry is `{id, name, url, enabled}`, and it is ALWAYS a
@@ -6600,7 +6600,10 @@ pub(crate) fn load_catalog_settings_merged() -> Value {
     if let Some(list) = stored_obj.get("upstream_manifests").and_then(|v| v.as_array()) {
         let valid: Vec<Value> = list
             .iter()
-            .filter(|m| !jstr(m, "url").is_empty())
+            .filter(|m| {
+                let url = jstr(m, "url");
+                !url.is_empty() && !upstream::is_retired_default_subtitle_manifest(&url)
+            })
             .cloned()
             .collect();
         if !valid.is_empty() {
@@ -9246,7 +9249,6 @@ async fn music_search(query: &str, limit: usize) -> Vec<Value> {
                     &serde_json::json!({"q": q_owned}),
                 );
             }
-            crate::httpc::wp_note_status(status);
             // A failed call is NOT cacheable: storing it would pin an empty music
             // browser for the whole TTL, which is exactly the bug being fixed.
             if status == 0 {
@@ -10617,140 +10619,14 @@ mod bitchord_tests {
     }
 }
 
-/* ── subtitles (backend.php:13789 + fd_get_item_subtitles) ────────────────── */
+/* ── subtitles ───────────────────────────────────────────────────────────── */
 
-/// Default subtitle provider (PHP `FD_DEFAULT_SUBTITLE_MANIFEST_URL`). It matches
-/// on the **IMDb id in the path** only — `videoHash`/`filename` are ignored by v3
-/// — so every `pm:` id has to be translated to `tt…` first, and a series id must
-/// keep its `:S:E` suffix or it answers an empty list.
-const DEFAULT_SUBTITLE_BASE: &str = "https://opensubtitles-v3.strem.io";
-
-/// Translate any id the addon can be asked about into an OpenSubtitles id.
-/// `lookup_imdb_by_title()` with the 600 s NEGATIVE cache the TDLib app has
-/// (`subtitleResolveMiss`) and the port was missing.
-///
-/// Only successes were ever cached, so a title with no IMDb entry re-ran the whole
-/// chain — index lookup + own API search + upstream search, 4-7 s — on **every**
-/// episode request, on the same event loop as the real work. Measured in PHP: one
-/// episode cost 3.2 s with 2 chain calls, the next 0.5 s with none once the marker
-/// existed. Keep the TTL short: it delays a title that appears in the index later.
-const TITLE_IMDB_MISS_TTL: i64 = 600;
-
-async fn imdb_by_title_cached(title: &str, year: &str) -> String {
-    let key = format!("{}|{}", title.trim().to_lowercase(), year.trim());
-    // A NEGATIVE cache entry (value `1`), so a hit is one hash lookup instead of a
-    // marker-file stat, and the TTL is enforced by the cache itself.
-    if crate::cache::get("title_imdb_miss", &key).is_some() {
-        return String::new();
-    }
-    let imdb = crate::wp_data::lookup_imdb_by_title(title, year).await;
-    if imdb.is_empty() {
-        crate::cache::put(
-            "title_imdb_miss",
-            &key,
-            &serde_json::json!(1),
-            TITLE_IMDB_MISS_TTL,
-            0,
-        );
-        log(
-            "title imdb miss cached",
-            &serde_json::json!({"title": title, "year": year, "ttl": TITLE_IMDB_MISS_TTL}),
-        );
-    } else {
-        crate::cache::invalidate("title_imdb_miss", &key);
-    }
-    imdb
-}
-
-async fn subtitle_target_id(item_type: &str, id: &str) -> String {
-    let lower = id.to_lowercase();
-    if lower.starts_with("tt") {
-        return id.to_string();
-    }
-    // `pm:post:<id>[:S:E]`
-    if let Some(rest) = id.strip_prefix("pm:post:") {
-        let mut parts = rest.split(':');
-        let pid = parts.next().unwrap_or("");
-        let season = parts.next().unwrap_or("");
-        let episode = parts.next().unwrap_or("");
-        let row = crate::wp_data::lookup_id("post", pid).await;
-        let mut imdb = jstr(&row, "imdb_id");
-        if imdb.is_empty() {
-            imdb = jstr(&row, "imdb");
-        }
-        if imdb.is_empty() {
-            // Resolve by title (two steps, both on our own stack).
-            let title = jstr(&row, "title");
-            let year = jstr(&row, "year");
-            if !title.is_empty() {
-                imdb = imdb_by_title_cached(&title, &year).await;
-            }
-        }
-        if imdb.is_empty() {
-            return String::new();
-        }
-        if !season.is_empty() && !episode.is_empty() {
-            return format!("{}:{}:{}", imdb, season, episode);
-        }
-        if item_type == "series" {
-            // A series without S/E can never match — answer empty rather than
-            // letting the provider return a junk list.
-            return String::new();
-        }
-        return imdb;
-    }
-    // `pm:file:<short_code>` -> title -> imdb
-    if let Some(code) = id.strip_prefix("pm:file:") {
-        let bot = get_bot_id();
-        let resolved = if bot.is_empty() {
-            resolve_shortcode_concurrent(code, &[]).await
-        } else {
-            resolve_shortcode(code, &bot, false).await
-        };
-        let mut title = jstr(&resolved, "title");
-        if title.is_empty() {
-            title = jstr(&resolved, "file_name");
-        }
-        if title.is_empty() {
-            return String::new();
-        }
-        return imdb_by_title_cached(&title, "").await;
-    }
-    String::new()
-}
-
-async fn handle_subtitles(ctx: &ReqCtx, path: &str) -> Response {
-    if ctx.public_code.is_some() {
-        // Public manifests do not advertise `subtitles`; clients use their own
-        // subtitle addon.
-        return stremio_json(200, &serde_json::json!({"subtitles": []}), "no-store");
-    }
-    let Some((item_type, id, _extra)) = split_addon(path, "/subtitles/") else {
-        return stremio_json(200, &serde_json::json!({"subtitles": []}), "no-store");
-    };
-    let target = subtitle_target_id(&item_type, &id).await;
-    if target.is_empty() {
-        log(
-            "subtitles: no target id",
-            &serde_json::json!({"item_type": item_type, "id": id}),
-        );
-        return stremio_json(200, &serde_json::json!({"subtitles": []}), "no-store");
-    }
-    let url = format!(
-        "{}/subtitles/{}/{}.json",
-        DEFAULT_SUBTITLE_BASE, item_type, target
-    );
-    let body = crate::httpc::cached_wp_json(&url, 3600, 12).await;
-    let subs = body
-        .get("subtitles")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    log(
-        "subtitles served",
-        &serde_json::json!({"id": id, "target": target, "count": subs.len()}),
-    );
-    stremio_json(200, &serde_json::json!({"subtitles": subs}), "no-store")
+/// Subtitles are no longer served by this addon. The built-in OpenSubtitles v3
+/// default provider was removed: a third-party subtitle host being unreachable must
+/// never be part of the origin path, and clients can install their own subtitle
+/// addon. Keep the route answering an empty list for any client still calling it.
+async fn handle_subtitles(_ctx: &ReqCtx, _path: &str) -> Response {
+    stremio_json(200, &serde_json::json!({"subtitles": []}), "no-store")
 }
 
 /// `fd_stremio_manifest_identity()` (backend.php:10831-10952).
@@ -10906,15 +10782,11 @@ async fn manifest(ctx: &ReqCtx) -> Value {
 
     // `resources` is an array of OBJECTS, exactly like the PHP
     // (backend.php:15418-15438): each one declares the `types` it serves, and
-    // meta/stream/subtitles also carry the full `idPrefixes`. A bare string
-    // array loses that scoping — the client cannot tell that (say) a `tvdb:`
-    // id is answerable — and `catalog` is only advertised when a row actually
-    // survived the filters.
-    let resources = manifest_resources(
-        &types,
-        !catalogs.is_empty(),
-        ctx.public_code.is_none(),
-    );
+    // meta/stream carry the full `idPrefixes`. A bare string array loses that
+    // scoping — the client cannot tell that (say) a `tvdb:` id is answerable —
+    // and `catalog` is only advertised when a row actually survived the filters.
+    // Subtitles are not advertised: this addon has no subtitle provider.
+    let resources = manifest_resources(&types, !catalogs.is_empty());
 
     // The SHIPPED logo only. The PHP keeps a raw.githubusercontent.com copy as a
     // fallback for deployments without `public/logo.png`; this port embeds the
@@ -11022,7 +10894,7 @@ fn active_types(settings: &Value) -> Vec<String> {
 /// The `resources` array (backend.php:15418-15438): objects, each declaring the
 /// `types` it serves, with `idPrefixes` on meta/stream/subtitles. `catalog` is
 /// advertised only when a row actually survived the filters.
-fn manifest_resources(types: &[String], has_catalogs: bool, include_subtitles: bool) -> Vec<Value> {
+fn manifest_resources(types: &[String], has_catalogs: bool) -> Vec<Value> {
     let mut resources: Vec<Value> = Vec::new();
     if has_catalogs {
         resources.push(serde_json::json!({
@@ -11033,13 +10905,6 @@ fn manifest_resources(types: &[String], has_catalogs: bool, include_subtitles: b
     for name in ["meta", "stream"] {
         resources.push(serde_json::json!({
             "name": name,
-            "types": types,
-            "idPrefixes": ID_PREFIXES,
-        }));
-    }
-    if include_subtitles {
-        resources.push(serde_json::json!({
-            "name": "subtitles",
             "types": types,
             "idPrefixes": ID_PREFIXES,
         }));
@@ -12429,8 +12294,8 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let with = manifest_resources(&types, true, true);
-        assert_eq!(with.len(), 4);
+        let with = manifest_resources(&types, true);
+        assert_eq!(with.len(), 3);
         assert!(with.iter().all(|r| r.is_object()), "resources are objects");
         assert_eq!(with[0]["name"], "catalog");
         assert_eq!(with[0]["types"], serde_json::json!(types));
@@ -12440,20 +12305,13 @@ mod tests {
             assert_eq!(r["idPrefixes"], serde_json::json!(ID_PREFIXES));
         }
         let names: Vec<&str> = with.iter().map(|r| r["name"].as_str().unwrap_or("")).collect();
-        assert_eq!(names, ["catalog", "meta", "stream", "subtitles"]);
-        // Public links do not advertise subtitles.
-        let public = manifest_resources(&types, true, false);
-        let public_names: Vec<&str> = public
-            .iter()
-            .map(|r| r["name"].as_str().unwrap_or(""))
-            .collect();
-        assert_eq!(public_names, ["catalog", "meta", "stream"]);
+        assert_eq!(names, ["catalog", "meta", "stream"]);
         // No catalogs → no `catalog` resource at all (backend.php:15418).
-        let without = manifest_resources(&types, false, true);
-        assert_eq!(without.len(), 3);
+        let without = manifest_resources(&types, false);
+        assert_eq!(without.len(), 2);
         assert!(without.iter().all(|r| r["name"] != "catalog"));
         // Only the ENABLED types are advertised (backend.php:15421).
-        let only_series = manifest_resources(&["series".to_string()], true, true);
+        let only_series = manifest_resources(&["series".to_string()], true);
         assert_eq!(only_series[0]["types"], serde_json::json!(["series"]));
         // The PHP's order: `pm_` BEFORE `pm:` (backend.php:15458).
         assert_eq!(

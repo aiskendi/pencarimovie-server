@@ -123,8 +123,10 @@ async fn raw_get(url: &str, timeout_secs: u64, extra: &HashMap<String, String>) 
 /// `fd_http_get_contents()`: one request, one retry through `telegra.my` when
 /// the failure looks like an in-path firewall reset, never panics.
 pub async fn get_contents(url: &str, timeout_secs: u64, extra: HashMap<String, String>) -> Option<String> {
-    let (ok, status, text, err) = raw_get(url, timeout_secs, &extra).await;
+    let origin_call = is_origin_api(url);
+    let (ok, mut status, text, err) = raw_get(url, timeout_secs, &extra).await;
     if ok {
+        note_origin_result(origin_call, status, None);
         return Some(text);
     }
     let mut err = err;
@@ -136,8 +138,10 @@ pub async fn get_contents(url: &str, timeout_secs: u64, extra: HashMap<String, S
             "outbound request reset, retrying once",
             &serde_json::json!({"url": url}),
         );
-        let (ok2, _s2, text2, err2) = raw_get(url, timeout_secs, &extra).await;
+        let (ok2, s2, text2, err2) = raw_get(url, timeout_secs, &extra).await;
+        status = s2;
         if ok2 {
+            note_origin_result(origin_call, status, None);
             return Some(text2);
         }
         err = err2;
@@ -148,15 +152,19 @@ pub async fn get_contents(url: &str, timeout_secs: u64, extra: HashMap<String, S
                 log("primary host failed, falling back to DPI proxy", &serde_json::json!({"url": url, "error": e}));
                 let mut h = extra.clone();
                 h.insert("Host".into(), "pencarimovie.com".into());
-                let (ok2, _, text2, err2) = raw_get(&alt, timeout_secs, &h).await;
+                let (ok2, s2, text2, err2) = raw_get(&alt, timeout_secs, &h).await;
+                status = s2;
                 if ok2 {
+                    note_origin_result(origin_call, status, None);
                     return Some(text2);
                 }
                 log("fallback host also failed", &serde_json::json!({"url": alt, "error": err2}));
+                err = err2;
             }
         }
     }
     log("http_get_contents failed", &serde_json::json!({"url": url, "status": status, "error": err}));
+    note_origin_result(origin_call, status, err.as_deref());
     None
 }
 
@@ -644,25 +652,27 @@ async fn http_json_h_status_inner(
     // speculative lookup. The rung is gone: `cache_only` is identical to plain on the
     // resolver, so the engine's one plain origin call IS a real resolve, and a connect
     // failure from it must arm the gate like any other.
-    if status != 0 {
-        wp_note_status(status);
-    } else if err.as_deref().map(is_unreachable_error).unwrap_or(false) {
-        wp_note_status(0);
-    } else {
-        // At most one line a minute: the condition is continuous on a slow origin,
-        // and forty copies of it crowd `debug.log` without adding information.
-        // `compare_exchange` is what makes concurrent callers log once, not once each.
-        let now = crate::storage::now();
-        let last = SLOW_ORIGIN_LOGGED_AT.load(std::sync::atomic::Ordering::Relaxed);
-        if now - last >= 60
-            && SLOW_ORIGIN_LOGGED_AT
-                .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
-                .is_ok()
-        {
-            log(
-                "origin slow (not down) - outage gate left alone",
-                &serde_json::json!({"url": target, "error": err}),
-            );
+    if origin_call {
+        if status != 0 {
+            wp_note_status(status);
+        } else if err.as_deref().map(is_unreachable_error).unwrap_or(false) {
+            wp_note_status(0);
+        } else {
+            // At most one line a minute: the condition is continuous on a slow origin,
+            // and forty copies of it crowd `debug.log` without adding information.
+            // `compare_exchange` is what makes concurrent callers log once, not once each.
+            let now = crate::storage::now();
+            let last = SLOW_ORIGIN_LOGGED_AT.load(std::sync::atomic::Ordering::Relaxed);
+            if now - last >= 60
+                && SLOW_ORIGIN_LOGGED_AT
+                    .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                    .is_ok()
+            {
+                log(
+                    "origin slow (not down) - outage gate left alone",
+                    &serde_json::json!({"url": target, "error": err}),
+                );
+            }
         }
     }
     if !ok {
@@ -810,6 +820,20 @@ fn is_unreachable_error(msg: &str) -> bool {
         || m.contains("no such host")
         || m.contains("certificate")
         || m.contains("unreachable")
+}
+
+/// Update the origin-down gate for one completed call, ONLY when the URL was the
+/// configured WordPress origin. Third-party hosts (upstream addons, subtitle
+/// providers, tunnel relays, music sources, ...) must never arm or clear it.
+fn note_origin_result(origin_call: bool, status: u16, err: Option<&str>) {
+    if !origin_call {
+        return;
+    }
+    if status != 0 {
+        wp_note_status(status);
+    } else if err.map(is_unreachable_error).unwrap_or(false) {
+        wp_note_status(0);
+    }
 }
 
 /// When the "origin slow" line was last written (`0` = never).
@@ -1033,6 +1057,20 @@ mod tests {
         assert!(wp_origin_down_secs() > 0, "a transport failure arms the gate");
         wp_note_status(200);
         assert_eq!(wp_origin_down_secs(), 0, "first answer after an outage reopens it");
+
+        // A third-party host must never move the origin gate, even with a
+        // connect-level failure. A real origin connect failure still arms it,
+        // while a read timeout is slowness and leaves it alone.
+        note_origin_result(false, 0, Some("dns error: No such host is known"));
+        assert_eq!(wp_origin_down_secs(), 0, "a third-party failure must not arm the gate");
+        note_origin_result(true, 0, Some("operation timed out"));
+        assert_eq!(wp_origin_down_secs(), 0, "a read timeout must not arm the gate");
+        note_origin_result(true, 0, Some("connection refused"));
+        assert!(wp_origin_down_secs() > 0, "an origin connect failure arms the gate");
+        note_origin_result(false, 200, None);
+        assert!(wp_origin_down_secs() > 0, "a third-party success must not clear the gate");
+        note_origin_result(true, 200, None);
+        assert_eq!(wp_origin_down_secs(), 0, "an origin answer clears the gate");
     }
 
     /// The regression that made the whole classification useless: the window was

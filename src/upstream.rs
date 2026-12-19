@@ -48,12 +48,6 @@ pub const DEFAULT_UPSTREAM_MANIFEST_URL: &str =
     "https://aiometadata.elfhosted.com/stremio/136f7ae5-2f15-471d-8f3f-79ee335bbd24/manifest.json";
 pub const DEFAULT_UPSTREAM_MANIFEST_NAME: &str = "AIOMetadata";
 
-/// `FD_DEFAULT_SUBTITLE_MANIFEST_URL` / `..._NAME` (backend.php:223-224).
-/// Declares `subtitles` only, so it is never asked for a catalog, meta or
-/// stream — the fan-outs are resource-aware for exactly this reason.
-pub const DEFAULT_SUBTITLE_MANIFEST_URL: &str = "https://opensubtitles-v3.strem.io/manifest.json";
-pub const DEFAULT_SUBTITLE_MANIFEST_NAME: &str = "OpenSubtitles v3";
-
 /// Stremio's `addonCollectionSet` rejects a descriptor over ~49 KB
 /// (`code 20004`, "Max descriptor size reached"). The PHP manifest reached
 /// 71 KB with a 170-catalog AIOMetadata config, so both runtimes cap it; the
@@ -71,14 +65,23 @@ pub struct Upstream {
     pub id: String,
 }
 
-/// The two upstreams a fresh install ships with (`fd_load_catalog_settings`
-/// defaults). An existing `storage/catalog_settings.json` that lists at least
-/// one valid manifest always overrides this.
+/// The upstream a fresh install ships with (`fd_load_catalog_settings` defaults).
+/// The built-in OpenSubtitles v3 default was removed; an existing
+/// `storage/catalog_settings.json` that lists at least one valid manifest always
+/// overrides this.
 pub fn default_manifests() -> Value {
     json!([
-        {"url": DEFAULT_UPSTREAM_MANIFEST_URL, "name": DEFAULT_UPSTREAM_MANIFEST_NAME},
-        {"url": DEFAULT_SUBTITLE_MANIFEST_URL, "name": DEFAULT_SUBTITLE_MANIFEST_NAME}
+        {"url": DEFAULT_UPSTREAM_MANIFEST_URL, "name": DEFAULT_UPSTREAM_MANIFEST_NAME}
     ])
+}
+
+/// The retired OpenSubtitles v3 default subtitle addon. Existing installs may
+/// still carry it in `storage/catalog_settings.json`; it is ignored everywhere so
+/// an old saved list cannot resurrect the removed third-party caller.
+pub fn is_retired_default_subtitle_manifest(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u == "https://opensubtitles-v3.strem.io"
+        || u.starts_with("https://opensubtitles-v3.strem.io/")
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -115,7 +118,7 @@ pub fn configured(settings: &Value, respect_master_switch: bool) -> Vec<Upstream
                 return None;
             }
             let url = s(m, "url");
-            if url.is_empty() {
+            if url.is_empty() || is_retired_default_subtitle_manifest(&url) {
                 return None;
             }
             let id = {
@@ -1419,14 +1422,16 @@ mod tests {
     }
 
     #[test]
-    fn default_manifests_are_the_php_defaults() {
+    fn default_manifests_are_aiometadata_only() {
         let m = default_manifests();
         let list = m.as_array().unwrap();
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 1);
         assert!(s(&list[0], "url").contains("aiometadata"));
         assert_eq!(s(&list[0], "name"), "AIOMetadata");
-        assert!(s(&list[1], "url").contains("opensubtitles-v3"));
-        assert_eq!(s(&list[1], "name"), "OpenSubtitles v3");
+        assert!(
+            !m.to_string().to_ascii_lowercase().contains("opensubtitles"),
+            "the OpenSubtitles default subtitle addon must not ship"
+        );
     }
 
     #[test]

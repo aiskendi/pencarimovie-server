@@ -138,6 +138,7 @@ impl Drop for ActivityGuard {
 ///
 /// The budget REFRESHES when an attempt makes progress (a re-resolve returned a
 /// new `file_id`, or an alternate bot was found) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see `hard_deadline` below.
+#[allow(dead_code)]
 const PREFLIGHT_BUDGET_SECS: u64 = 20;
 
 /// How long ONE resolve may take inside the download pre-flight.
@@ -172,6 +173,7 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// Keeping the ceiling under 30 s means the handler always gets to answer with the
 /// retryable 503 instead. The same bound is what
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
+#[allow(dead_code)]
 const PREFLIGHT_HARD_CAP_SECS: u64 = 16;    // 2026-11-30: 8 -> 16. A cold relay mint measured 12-20 s tonight, so an 8 s ceiling GUARANTEED `503 ORIGIN_BUSY` for exactly the codes the origin was still working on. 16 covers the common case and stays under the 30 s router limit.
 
 // Desktop (no PaaS router in front) pre-flight budgets.
@@ -186,12 +188,18 @@ const PREFLIGHT_HARD_CAP_SECS_DESKTOP: u64 = 45;
 const PRIME_GATE_WAIT_SECS_DESKTOP: u64 = 20;
 const PRIME_GATE_RETRY_WAIT_SECS_DESKTOP: u64 = 15;
 
+// UNIFIED (2026-12-19): the PaaS/desktop split is gone on this build. The
+// desktop values apply even when a PaaS marker is set (PM_PAAS, PM_BIND_PUBLIC,
+// DYNO, ...): the short caps only existed to fit a 30 s router in front of the
+// install, and with them a slow origin was answered `503 origin busy` after
+// 15 s while the same request would have resolved a few seconds later. One
+// budget for every host.
 fn preflight_budget_secs() -> u64 {
-    if crate::paas_env_present() { PREFLIGHT_BUDGET_SECS } else { PREFLIGHT_BUDGET_SECS_DESKTOP }
+    PREFLIGHT_BUDGET_SECS_DESKTOP
 }
 
 fn preflight_hard_cap_secs() -> u64 {
-    if crate::paas_env_present() { PREFLIGHT_HARD_CAP_SECS } else { PREFLIGHT_HARD_CAP_SECS_DESKTOP }
+    PREFLIGHT_HARD_CAP_SECS_DESKTOP
 }
 
 /// How long the first byte WAITS for a retryable origin condition instead of
@@ -1249,26 +1257,19 @@ async fn reboot_stalled_bot(bot_id: &str) -> Result<Arc<crate::telegram::BotEntr
 /// had not landed inside two 6 s windows while dozens of bodies shared the same
 /// four connections. The part arrives; the window was simply shorter than a
 /// contended fetch.
+#[allow(dead_code)]
 pub const PRIME_GATE_WAIT_SECS_PAAS: u64 = 8;
 
-/// [`PRIME_GATE_WAIT_SECS`], narrowed when a platform router is in front of us.
+/// [`PRIME_GATE_WAIT_SECS`], unified to the desktop window (2026-12-19): no
+/// PaaS narrowing on this build.
 fn prime_gate_wait_secs() -> u64 {
-    if crate::paas_env_present() {
-        PRIME_GATE_WAIT_SECS_PAAS
-    } else {
-        PRIME_GATE_WAIT_SECS_DESKTOP
-    }
+    PRIME_GATE_WAIT_SECS_DESKTOP
 }
 
-/// The window a STALLED prime gets to retry with. PaaS keeps the short retry
-/// (the router's 30 s); desktop gets a full, patient window so a slow wire is
-/// not refused just because the first window was not long enough.
+/// The window a STALLED prime gets to retry with; unified to the desktop
+/// window (2026-12-19).
 fn prime_retry_wait_secs() -> u64 {
-    if crate::paas_env_present() {
-        PRIME_GATE_RETRY_WAIT_SECS
-    } else {
-        PRIME_GATE_RETRY_WAIT_SECS_DESKTOP
-    }
+    PRIME_GATE_RETRY_WAIT_SECS_DESKTOP
 }
 
 
@@ -7417,6 +7418,16 @@ mod tests {
             worst < 30,
             "worst-case first byte is {worst}s, which the 30s router would kill"
         );
+    }
+
+    /// 2026-12-19: the PaaS/desktop split is removed - one set of budgets, the
+    /// desktop ones, whatever the environment says.
+    #[test]
+    fn the_preflight_budgets_are_unified() {
+        assert_eq!(preflight_budget_secs(), PREFLIGHT_BUDGET_SECS_DESKTOP);
+        assert_eq!(preflight_hard_cap_secs(), PREFLIGHT_HARD_CAP_SECS_DESKTOP);
+        assert_eq!(prime_gate_wait_secs(), PRIME_GATE_WAIT_SECS_DESKTOP);
+        assert_eq!(prime_retry_wait_secs(), PRIME_GATE_RETRY_WAIT_SECS_DESKTOP);
     }
 
     /// This is the bug that made BitChord sit on "upgrading quality" forever: the

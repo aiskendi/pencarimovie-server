@@ -2172,16 +2172,17 @@ pub async fn auto_provision_guest(
             });
         }
     }
-    // Rows that are neither serving nor retired: an entry that has never logged in
-    // here. That is still an operator's pool, so it is not written over with a
-    // guest bot.
+    // Rows without a local session cannot serve. They used to block guest
+    // provisioning here (and again in lease_guest_bot_with), leaving a node
+    // stuck with "no signed-in bot" even though it had no usable session.
+    // A usable row was already returned by pool_ready() above, so reaching
+    // this point means any remaining rows are stale and may be shipped over
+    // by a fresh lease.
     if !pool.is_empty() && !pool_is_all_dead(&pool) {
-        let msg = "The bot pool has no signed-in bot. Sign one in, or remove the dead rows.";
         log(
-            "provision refused - the pool has rows but none can serve",
+            "guest lease allowed - pool rows have no signed-in session",
             &serde_json::json!({"pool": pool.len()}),
         );
-        return Err(ProvisionResult::error(msg));
     }
 
     match lease_guest_bot(tg).await {
@@ -2485,8 +2486,7 @@ async fn lease_guest_bot_with(
     // active). A dead bot is REMOVED by `mark_bot_dead()`; a token is only leased
     // once nothing on file can serve — which includes the case where every
     // `BOT_TOKENS` entry is retired (that variable cannot be edited at runtime).
-    let pool = get_bot_pool();
-    if !beside_pool && !pool.is_empty() && !pool_is_all_dead(&pool) {
+    if !beside_pool && !pool_ready().is_empty() {
         return Err(
             "The bot pool still has a usable bot, so no guest bot was leased. Remove the dead ones and add a working token."
                 .to_string(),

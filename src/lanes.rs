@@ -289,7 +289,7 @@ pub fn enabled_specs() -> Vec<(i32, String)> {
         .collect()
 }
 
-pub fn add_entry(api_id: i32, api_hash: &str) -> Result<ApiIdEntry, String> {
+pub fn validate_entry(api_id: i32, api_hash: &str) -> Result<ApiIdEntry, String> {
     let hash = api_hash.trim();
     if api_id <= 0 {
         return Err("api_id must be a positive integer".to_string());
@@ -297,11 +297,15 @@ pub fn add_entry(api_id: i32, api_hash: &str) -> Result<ApiIdEntry, String> {
     if hash.len() < 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("api_hash must be the 32-character hex string Telegram issued".to_string());
     }
+    Ok(ApiIdEntry::new(api_id, hash, "file"))
+}
+
+pub fn add_entry(api_id: i32, api_hash: &str) -> Result<ApiIdEntry, String> {
+    let entry = validate_entry(api_id, api_hash)?;
     let mut rows = read_entries();
     if rows.iter().any(|e| e.api_id == api_id) {
         return Err(format!("api_id {} is already in the pool", api_id));
     }
-    let entry = ApiIdEntry::new(api_id, hash, "file");
     rows.push(entry.clone());
     save_entries(&rows)?;
     Ok(entry)
@@ -888,6 +892,19 @@ impl LaneRegistry {
         }
         lanes.push(lane);
         true
+    }
+
+    /// Drop a lane that was opened for an api_id that did not verify.
+    pub fn remove_lane(&self, api_id: i32) -> bool {
+        let Ok(mut lanes) = self.lanes.write() else {
+            return false;
+        };
+        let before = lanes.len();
+        lanes.retain(|l| l.api_id != api_id);
+        if let Ok(mut by_bot) = self.by_bot.lock() {
+            by_bot.retain(|_, lane| lane.api_id != api_id);
+        }
+        lanes.len() != before
     }
 
     pub fn default_lane(&self) -> Arc<Lane> {

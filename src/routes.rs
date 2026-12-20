@@ -1429,10 +1429,22 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
         // this install only. A pair that IS shared is posted to the origin's
         // pool, which is what lets other installs pick it up later.
         let share = input.get("share").and_then(|v| v.as_bool()).unwrap_or(false);
-        let entry = match crate::lanes::add_entry(api_id, api_hash) {
+        let entry = match crate::lanes::validate_entry(api_id, api_hash) {
             Ok(e) => e,
             Err(e) => return json_response(400, &serde_json::json!({"ok": 0, "message": e})),
         };
+        if crate::lanes::load_entries()
+            .iter()
+            .any(|e| e.api_id == entry.api_id)
+        {
+            return json_response(
+                400,
+                &serde_json::json!({
+                    "ok": 0,
+                    "message": format!("api_id {} is already in the pool", entry.api_id),
+                }),
+            );
+        }
         // OPEN THE LANE NOW, and let the lease be the validity test.
         //
         // A wrong api_id/api_hash cannot be detected by looking at it: the pair is
@@ -1469,15 +1481,26 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
                 )
                 .await
                 {
-                    Ok(Ok(res)) => {
-                        lane_state = serde_json::json!({
-                            "live": true,
-                            "bot_id": res.bot_id,
-                            "bot_username": res.bot_username,
-                            "api_valid": true,
-                            "workers": workers,
-                        });
-                    }
+                    Ok(Ok(res)) => match crate::lanes::add_entry(entry.api_id, &entry.api_hash) {
+                        Ok(_) => {
+                            crate::lanes::set_lane_bot_identity(
+                                entry.api_id,
+                                &res.bot_id,
+                                &res.bot_username,
+                                &res.bot_name,
+                            );
+                            lane_state = serde_json::json!({
+                                "live": true,
+                                "bot_id": res.bot_id,
+                                "bot_username": res.bot_username,
+                                "api_valid": true,
+                                "workers": workers,
+                            });
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                        }
+                    },
                     Ok(Err(e)) => {
                         // The row is kept (the operator can retry once the origin
                         // has a bot to lease) but it is NOT live, and the answer
@@ -1497,7 +1520,12 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
             error = Some("api_id lanes are not published in this process".to_string());
         }
         let live = lane_state.get("live").and_then(|v| v.as_bool()).unwrap_or(false);
-        let shared = if share {
+        if !live {
+            if let Some(reg) = crate::lanes::registry() {
+                reg.remove_lane(entry.api_id);
+            }
+        }
+        let shared = if share && live {
             crate::lanes::contribute_to_origin(entry.api_id, &entry.api_hash).await
         } else {
             false
@@ -1515,7 +1543,7 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
                     "API ID verified - a bot signed in on it and the lane is live now.".to_string()
                 } else {
                     format!(
-                        "Saved, but not enabled: {}. Fix the api_id/api_hash and enable it again to retry.",
+                        "Not saved: {}. Fix the api_id/api_hash and try again.",
                         error.unwrap_or_else(|| "unknown error".to_string())
                     )
                 },

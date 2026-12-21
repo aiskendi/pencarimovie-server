@@ -366,6 +366,10 @@ struct FileWindow {
     /// [`FILE_WINDOW_STUCK_SECS`] is holding parts that are never coming back,
     /// and the only thing that can free it is [`FileWindow::reset_stuck`].
     last_progress: std::time::Instant,
+    /// Bumped when a wedged window is reset. Slots acquired in an older epoch
+    /// may still finish; their late answer, rejection and release must not
+    /// change the accounting of the new epoch's requests.
+    epoch: u64,
 }
 
 /// Where a bot's window starts: MadelineProto's `$fileWindow = 1.0`.
@@ -386,6 +390,7 @@ impl FileWindow {
             answers_since_decrease: f32::INFINITY,
             cap: FILE_WINDOW_MAX,
             last_progress: std::time::Instant::now(),
+            epoch: 0,
         }
     }
 
@@ -496,6 +501,7 @@ impl FileWindow {
     /// owned by one wedged response, so every retry answered `503 PARTS_BUSY`
     /// and the player never got a first byte.
     fn reset_stuck(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.window = (self.window / 2.0).max(1.0);
         self.in_flight = 0;
         self.answers_since_grow = 0;
@@ -522,7 +528,15 @@ impl FileWindow {
         self.answers_since_decrease += 1.0;
         self.answers_since_grow = self.answers_since_grow.saturating_add(1);
         let limit = self.limit();
-        if self.answers_since_grow >= limit && self.in_flight >= limit && (self.window as u32) < self.cap {
+        // Full means the body ceiling, not the nominal window. From limit 4
+        // upward bodies may not take the reserved pre-flight slot(s); testing
+        // against `limit` let a single body stop growing at 4.0953 (limit 4,
+        // body_limit 3) with a cap of 20, so read-ahead queued behind three
+        // slots per bot for 10 s at a time.
+        if self.answers_since_grow >= limit
+            && self.in_flight >= self.body_limit()
+            && (self.window as u32) < self.cap
+        {
             let next = (self.window + 1.0 / self.window).min(self.cap as f32);
             if next > self.window {
                 self.window = next;
@@ -622,6 +636,12 @@ fn window_cap_from(workers: usize, inflight: usize) -> u32 {
 /// `body = false` takes it under the full learned window (a pre-flight, which is
 /// the one request that must never be starved by read-ahead).
 fn file_window_try(key: &str, body: bool) -> bool {
+    file_window_try_epoch(key, body).is_some()
+}
+
+/// Take one slot and return the window epoch that admitted it. Completion and
+/// release must use the same epoch so a reset cannot mix old and new holders.
+fn file_window_try_epoch(key: &str, body: bool) -> Option<u64> {
     let mut map = file_windows();
     if !map.contains_key(key) {
         if map.len() >= FILE_WINDOW_BOTS {
@@ -632,16 +652,13 @@ fn file_window_try(key: &str, body: bool) -> bool {
         }
         map.insert(key.to_string(), FileWindow::with_cap(file_window_cap_for(key)));
     }
-    match map.get_mut(key) {
-        Some(w) => {
-            if body {
-                w.try_acquire_body()
-            } else {
-                w.try_acquire()
-            }
-        }
-        None => false,
-    }
+    let w = map.get_mut(key)?;
+    let acquired = if body {
+        w.try_acquire_body()
+    } else {
+        w.try_acquire()
+    };
+    acquired.then_some(w.epoch)
 }
 
 // NEVER call `log()` while a `std::sync::Mutex` is held (2026-12-19).
@@ -654,9 +671,12 @@ fn file_window_try(key: &str, body: bool) -> bool {
 // mutex, and all workers were stuck — `/` and `/api/version` timed out, CPU 0,
 // the log stopped on that very line. Take the values under the guard, drop it,
 // then log.
-fn file_window_answer(bot_id: &str) {
+fn file_window_answer(bot_id: &str, epoch: u64) {
     let grown = {
         if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            if w.epoch != epoch {
+                return;
+            }
             let before = w.limit();
             let in_flight = w.in_flight;
             w.on_answer();
@@ -682,9 +702,12 @@ fn file_window_answer(bot_id: &str) {
     }
 }
 
-fn file_window_reject(bot_id: &str) {
+fn file_window_reject(bot_id: &str, epoch: u64) {
     let halved = {
         if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            if w.epoch != epoch {
+                return;
+            }
             let before = w.limit();
             w.on_reject();
             if w.limit() != before {
@@ -704,9 +727,11 @@ fn file_window_reject(bot_id: &str) {
     }
 }
 
-fn file_window_release(bot_id: &str) {
+fn file_window_release(bot_id: &str, epoch: u64) {
     if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
-        w.release();
+        if w.epoch == epoch {
+            w.release();
+        }
     }
 }
 
@@ -721,12 +746,12 @@ fn file_window_state(bot_id: &str) -> String {
 
 /// How long a FULL window may sit without moving before it is declared wedged.
 ///
-/// Shorter than [`PRIME_GATE_WAIT_SECS`] (12 s) on purpose: the waiter that finds
-/// a wedged window has to be able to heal it INSIDE its own wait, or the heal
-/// lands after the `503` it exists to prevent. A healthy full window returns a
-/// part every few hundred milliseconds ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â measured p50 part time on this install
-/// is 0.3ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ1.5 s per lane ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â so ten seconds of silence cannot be a slow pipe.
-pub const FILE_WINDOW_STUCK_SECS: u64 = 10;
+/// This must exceed the part fetch deadline. The old 10 s threshold reset a
+/// healthy but slow window while its three parts were still within their 30 s
+/// fetch budget; zeroing `in_flight` then let more parts in and every late
+/// completion corrupted the new count. Give the real deadline and its caller
+/// backstop time to fire first, then reset only a genuinely overdue window.
+pub const FILE_WINDOW_STUCK_SECS: u64 = PART_FETCH_TIMEOUT_SECS + 5;
 
 /// Slots at the top of the learned window that a stream BODY may not take, kept
 /// for pre-flights.
@@ -760,23 +785,26 @@ fn file_window_reset_stuck(key: &str) -> Option<(u32, u32, u32)> {
 /// A held part slot. Releases on drop, INCLUDING when the fetch future is
 /// dropped mid-flight (the pre-flight's 12 s timeout, a cancelled body): a slot
 /// that leaked would shrink the window forever.
-struct FileWindowSlot(String);
+struct FileWindowSlot {
+    key: String,
+    epoch: u64,
+}
 
 impl FileWindowSlot {
     /// Record the answer BEFORE the slot is returned ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see [`FileWindow::on_answer`].
     fn answered(&self) {
-        file_window_answer(&self.0);
+        file_window_answer(&self.key, self.epoch);
     }
 
     /// Record a rejection before the slot is returned.
     fn rejected(&self) {
-        file_window_reject(&self.0);
+        file_window_reject(&self.key, self.epoch);
     }
 }
 
 impl Drop for FileWindowSlot {
     fn drop(&mut self) {
-        file_window_release(&self.0);
+        file_window_release(&self.key, self.epoch);
     }
 }
 
@@ -790,8 +818,10 @@ impl Drop for FileWindowSlot {
 #[allow(dead_code)]
 async fn file_window_slot(bot_id: &str) -> FileWindowSlot {
     let key = file_window_key(bot_id);
-    let _ = file_window_queue(&key, None, true).await;
-    FileWindowSlot(key)
+    let epoch = file_window_queue(&key, None, true)
+        .await
+        .expect("an unbounded slot wait cannot time out");
+    FileWindowSlot { key, epoch }
 }
 
 /// The same, bounded by `wait`, for the PRE-FLIGHT: a first byte has a router
@@ -805,14 +835,18 @@ async fn file_window_slot_within(
     let key = file_window_key(bot_id);
     file_window_queue(&key, Some(wait), body)
         .await
-        .then(|| FileWindowSlot(key))
+        .map(|epoch| FileWindowSlot { key, epoch })
 }
 
-async fn file_window_queue(key: &str, wait: Option<std::time::Duration>, body: bool) -> bool {
+async fn file_window_queue(
+    key: &str,
+    wait: Option<std::time::Duration>,
+    body: bool,
+) -> Option<u64> {
     let started = std::time::Instant::now();
     loop {
-        if file_window_try(key, body) {
-            return true;
+        if let Some(epoch) = file_window_try_epoch(key, body) {
+            return Some(epoch);
         }
         // A window that is FULL and not moving is not slow, it is lost ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â and
         // nothing else in the engine can tell: a busy pool never returns an
@@ -837,7 +871,7 @@ async fn file_window_queue(key: &str, wait: Option<std::time::Duration>, body: b
         }
         if let Some(wait) = wait {
             if started.elapsed() >= wait {
-                return false;
+                return None;
             }
         }
         // Short poll: the window is a few integers under a mutex and the release
@@ -1007,7 +1041,11 @@ fn part_timeout_error() -> crate::telegram::GramErr {
 /// Ten seconds is longer than any healthy part round trip (p50 0.3Ã¢â‚¬â€œ1.5 s here)
 /// and short enough that the ladder fails the part over to another lane before
 /// the player's own buffer runs dry.
-pub const FILE_WINDOW_QUEUE_WAIT_SECS: u64 = 10;
+///
+/// Live 100 MiB tests after the window-growth fix still saw a healthy learned
+/// window take longer than 10 s to cycle a slot while warming from 2 to 8.
+/// Waiting 30 s avoids treating that healthy queue as a failure and retrying it.
+pub const FILE_WINDOW_QUEUE_WAIT_SECS: u64 = 30;
 
 /// Prefix of the error that means THIS PROCESS made a part wait, so it must never
 /// be counted against the DC: not as a window rejection, not as a lane failure.
@@ -1404,7 +1442,13 @@ where
 /// first byte instead of at the last. The write is skipped when the entry is
 /// already verified for this exact id: every request primes, and a cache write
 /// per request is not free.
-fn mark_reference_verified(short_code: &str, bot_id: &str, file_id: &str, file_size: u64) {
+fn mark_reference_verified(
+    short_code: &str,
+    bot_id: &str,
+    file_id: &str,
+    file_size: u64,
+    file_name: &str,
+) {
     if short_code.is_empty() || bot_id.is_empty() || file_id.is_empty() {
         return;
     }
@@ -1422,8 +1466,32 @@ fn mark_reference_verified(short_code: &str, bot_id: &str, file_id: &str, file_s
     if file_size > 0 {
         merged["file_size"] = serde_json::json!(file_size);
     }
+    // An expired reference invalidates the cached row before the refresh.
+    // The refreshed origin answer carries an id and size only, while
+    // `save_resolve_cache` refuses to persist metadata-less rows. Carry the
+    // already-known name into the row, otherwise the proven id is dropped and
+    // the next Range repeats the expired-fetch cycle forever.
+    let has_name = !jstr(&merged, "title").is_empty() || !jstr(&merged, "file_name").is_empty();
+    if !has_name && !file_name.trim().is_empty() {
+        merged["file_name"] = Value::String(file_name.trim().to_string());
+    }
     merged["verified_at"] = serde_json::json!(now());
     save_resolve_cache(short_code, bot_id, &merged);
+}
+
+/// Record a mid-body refresh under the bot that owns the new reference.
+/// Each bot's cache row must only ever receive ids minted for that bot.
+fn remember_refreshed_id(
+    refreshed: &std::sync::Mutex<HashMap<String, String>>,
+    bot: &str,
+    new_id: &str,
+) {
+    if bot.is_empty() || new_id.is_empty() {
+        return;
+    }
+    if let Ok(mut current) = refreshed.lock() {
+        current.insert(bot.to_string(), new_id.to_string());
+    }
 }
 
 fn prime_split(want: u64) -> (u64, Option<(u64, u64)>) {
@@ -1450,6 +1518,16 @@ pub const BODY_WINDOW_ATTEMPTS: u32 = 3;
 /// releases its window slot ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it never records a rejection against the
 /// connection, which is why a DC that stalled every part could not be parked.
 pub const PART_FETCH_TIMEOUT_SECS: u64 = 30;
+
+/// Default no-byte guard for a whole response body.
+///
+/// The body's inner fetch has a 30 s part deadline, then a retry can wait for a
+/// part slot before its next attempt. Aborting at 20 s killed the future before
+/// that deadline could report, release its slot and fail over to another lane,
+/// leaving the player with a truncated HTTP body. Keep the outer guard longer
+/// than one fetch deadline plus one queue window so the recovery ladder gets to
+/// run; `RR_STREAM_STALL_MS` remains an explicit operator override.
+pub const STREAM_STALL_TIMEOUT_SECS: u64 = PART_FETCH_TIMEOUT_SECS + FILE_WINDOW_QUEUE_WAIT_SECS + 5;
 
 /// Does this error mean the bot's SESSION is broken rather than its network?
 ///
@@ -4346,7 +4424,7 @@ async fn lane_io_for(
                 // lane paid it, in waves, and the first byte landed at 26-27 s
                 // (log: "local refresh timed out ... source=lane_direct timeout_secs=6"
                 // from the same bots four times over). The body already has a
-                // mid-body refresh path (CHANGE 1, `refreshed_id`) that heals a dead
+                // mid-body refresh path (CHANGE 1, `refreshed_ids`) that heals a dead
                 // reference on the first failed part, so the mint belongs there.
                 log(
                     "lane reference stale - keeping it in the body to heal (no mint before first byte)",
@@ -5580,7 +5658,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // The reference is PROVEN here, which is the earliest it can be
                 // proven ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see [`mark_reference_verified`] for the measured loop
                 // this breaks.
-                mark_reference_verified(&short_code, &bot_id, &file_id, file_size);
+                mark_reference_verified(
+                    &short_code,
+                    &bot_id,
+                    &file_id,
+                    file_size,
+                    &file_name,
+                );
                 // THE FILE'S OWN HEADER, READ ONCE AND CACHED.
                 //
                 // A FLAC or ALAC sent as a Telegram `document` carries no Audio
@@ -6258,6 +6342,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // windows across connections (see the closure below).
     let entry_for_task = entry.clone();
     let short_code_for_task = short_code.clone();
+    let file_name_for_cache = file_name.clone();
     let bot_for_task = bot_id.clone();
     let file_size_for_task = file_size;
     let persist_id = file_id.clone();
@@ -6589,15 +6674,15 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 w.push(io);
             }
         }
-        // The id that actually worked gets persisted (whichever lane refreshed
-        // last is the one that proved a live reference).
-        let refreshed_id: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        // Each bot's refreshed id is kept separately and persisted under that
+        // same bot's cache key.
+        let refreshed_ids: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
 
         let stream = futures_util::stream::iter(plan.into_iter().enumerate().map(|(i, (p, w))| {
             let lanes = body_lanes.clone();
-            let refreshed_id = refreshed_id.clone();
+            let refreshed_ids = refreshed_ids.clone();
             let code_for_refresh = short_code_for_task.clone();
             let size_for_refresh = file_size_for_task;
             async move {
@@ -6813,9 +6898,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                         1,
                                                         std::sync::atomic::Ordering::Relaxed,
                                                     );
-                                                    if let Ok(mut slot) = refreshed_id.lock() {
-                                                        *slot = Some(new_id);
-                                                    }
+                                                    remember_refreshed_id(
+                                                        &refreshed_ids,
+                                                        &io.bot,
+                                                        &new_id,
+                                                    );
                                                     io.refresh_ok();
                                                     refreshed_now = true;
                                                     log(
@@ -6960,13 +7047,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // STALL GUARD (2026-12-19): a flood-waited fleet made one 4.19 GB
         // tail-range body block for 60 s and spin hundreds of window retries
         // (each queuing a part slot for 10 s) with zero bytes sent. A body that
-        // waits RR_STREAM_STALL_MS (default 20 s) for the next part is aborted
+        // waits RR_STREAM_STALL_MS (default 45 s) for the next part is aborted
         // instead of retrying forever; the request ends, the player retries once,
         // and the client log is not flooded.
         let stall_ms: u64 = std::env::var("RR_STREAM_STALL_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(20_000);
+            .unwrap_or(STREAM_STALL_TIMEOUT_SECS * 1_000);
         let stall = std::time::Duration::from_millis(stall_ms.max(1_000));
         loop {
             // A seek or a closed tab drops the receiver. Detecting it only when
@@ -7094,20 +7181,28 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             );
         }
         if !short_code_for_task.is_empty() && !bot_for_task.is_empty() {
-            let working_id = refreshed_id
+            let refreshed = refreshed_ids
                 .lock()
                 .ok()
-                .and_then(|slot| slot.clone())
-                .unwrap_or(persist_id);
-            let mut merged = resolve_shortcode_cached(&short_code_for_task, &bot_for_task)
-                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            if !merged.is_object() {
-                merged = Value::Object(serde_json::Map::new());
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for (bot, id) in &refreshed {
+                mark_reference_verified(
+                    &short_code_for_task,
+                    bot,
+                    id,
+                    file_size_for_task,
+                    &file_name_for_cache,
+                );
             }
-            merged["file_id_mt"] = Value::String(working_id);
-            merged["file_size"] = serde_json::json!(file_size_for_task);
-            merged["verified_at"] = serde_json::json!(now());
-            save_resolve_cache(&short_code_for_task, &bot_for_task, &merged);
+            let working_id = refreshed.get(&bot_for_task).unwrap_or(&persist_id);
+            mark_reference_verified(
+                &short_code_for_task,
+                &bot_for_task,
+                working_id,
+                file_size_for_task,
+                &file_name_for_cache,
+            );
         }
     });
 
@@ -7922,10 +8017,10 @@ mod tests {
         w.last_progress = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(FILE_WINDOW_STUCK_SECS + 1))
             .expect("an Instant this recent can always be aged");
-        assert!(w.stuck(FILE_WINDOW_STUCK_SECS), "full and silent for 11 s");
+        assert!(w.stuck(FILE_WINDOW_STUCK_SECS), "full and silent past the deadline");
 
         w.reset_stuck();
-        assert_eq!(w.in_flight, 0, "nothing it counted can still finish");
+        assert_eq!(w.in_flight, 0, "the old epoch no longer counts");
         assert_eq!(w.limit(), 1, "2.0 / 2 = 1.0, and it backs off like a rejection");
         assert!(!w.stuck(FILE_WINDOW_STUCK_SECS), "a reset window is fresh");
         assert!(w.try_acquire(), "the waiter that healed it gets in");
@@ -7982,6 +8077,33 @@ mod tests {
             "the second waiter must not halve it again"
         );
         assert!(file_window_try(key, true), "and the freed slot is usable");
+    }
+
+    #[test]
+    fn a_slot_from_before_a_wedge_reset_cannot_change_the_new_window() {
+        let key = "issue24-wedged-epoch-test";
+        let old_epoch = file_window_try_epoch(key, true).expect("old body slot");
+        {
+            let mut map = file_windows();
+            let w = map.get_mut(&file_window_key(key)).unwrap();
+            w.last_progress = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(FILE_WINDOW_STUCK_SECS + 1))
+                .expect("an Instant this recent can always be aged");
+        }
+        assert!(file_window_reset_stuck(key).is_some());
+        let new_epoch = file_window_try_epoch(key, true).expect("new body slot");
+        assert_ne!(old_epoch, new_epoch, "a reset must start a new epoch");
+
+        file_window_answer(key, old_epoch);
+        file_window_release(key, old_epoch);
+        {
+            let map = file_windows();
+            let w = map.get(&file_window_key(key)).unwrap();
+            assert_eq!(w.in_flight, 1, "the new holder is still counted");
+            assert_eq!(w.answers_since_grow, 0, "an old answer cannot grow it");
+        }
+        file_window_release(key, new_epoch);
+        assert_eq!(file_windows().get(&file_window_key(key)).unwrap().in_flight, 0);
     }
 
     /// The window's ceiling is the PROCESS part budget, not one connection's.    ///
@@ -8181,5 +8303,59 @@ mod tests {
         assert!(!is_local_queue_error(&stall.message));
         assert!(!is_local_queue_error(&dropped.message));
         assert!(!is_local_queue_error(&flood.message));
+    }
+
+    #[test]
+    fn a_body_can_grow_the_learned_window_past_four() {
+        let mut w = FileWindow::with_cap(20);
+        for _ in 0..20_000 {
+            while w.try_acquire_body() {}
+            assert!(w.in_flight > 0, "a body must get at least one slot");
+            w.on_answer();
+            w.release();
+        }
+        assert!(
+            w.limit() > 4,
+            "a full body window must keep probing instead of pinning at 4"
+        );
+        assert_eq!(
+            w.limit(),
+            w.cap,
+            "the window should reach the configured cap under sustained body load"
+        );
+        assert_eq!(w.body_limit(), w.cap - 2, "the cap keeps its pre-flight reserve");
+    }
+
+    #[test]
+    fn a_verified_refresh_keeps_metadata_and_is_cached_again() {
+        let short_code = "issue24-verified-cache-row";
+        let bot_id = "issue24-test-bot";
+        mark_reference_verified(short_code, bot_id, "fresh-verified-id", 12_345, "episode.mkv");
+        let hit = crate::resolve::resolve_shortcode_cached(short_code, bot_id)
+            .expect("the verified refresh must be a usable cached row");
+        assert_eq!(jstr(&hit, "file_id_mt"), "fresh-verified-id");
+        assert_eq!(hit["file_size"], 12_345);
+        assert_eq!(jstr(&hit, "file_name"), "episode.mkv");
+        assert!(hit["verified_at"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn refreshed_ids_are_tracked_per_bot() {
+        let slot = std::sync::Mutex::new(HashMap::new());
+        remember_refreshed_id(&slot, "bot-a", "id-a");
+        remember_refreshed_id(&slot, "bot-b", "id-b");
+        remember_refreshed_id(&slot, "bot-a", "id-a-new");
+        let current = slot.lock().unwrap();
+        assert_eq!(current.get("bot-a").map(String::as_str), Some("id-a-new"));
+        assert_eq!(current.get("bot-b").map(String::as_str), Some("id-b"));
+    }
+
+    #[test]
+    fn the_body_stall_guard_outwaits_the_part_deadline_and_retry_queue() {
+        assert!(
+            STREAM_STALL_TIMEOUT_SECS
+                > PART_FETCH_TIMEOUT_SECS + FILE_WINDOW_QUEUE_WAIT_SECS,
+            "the outer abort must not cut off the inner deadline and its retry"
+        );
     }
 }

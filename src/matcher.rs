@@ -1452,6 +1452,58 @@ fn strip_split_parts(name: &str, named: Option<u32>) -> String {
     out
 }
 
+/// Byte spans of every `\b{year}\b` token in `text`, in order.
+fn year_token_spans(text: &str, year: &str) -> Vec<(usize, usize)> {
+    if year.is_empty() {
+        return Vec::new();
+    }
+    let re = rx(&format!("\\b{}\\b", escape(year)));
+    re.find_iter(text)
+        .flatten()
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+/// Remove only the LAST `\b{year}\b` token from a catalogue title / AKA.
+///
+/// A film whose name repeats the release year ("1984 1984 • Movie", "2012 2012
+/// • Movie") used to lose BOTH tokens, so the target became empty and the file
+/// was rejected. The last token is the trailing release year; an earlier one is
+/// the film's name and must stay. When the year IS the whole title (`1984`)
+/// removing it would leave nothing, so the title year is kept.
+fn strip_last_year_token(text: &str, year: &str) -> String {
+    let Some(&(start, end)) = year_token_spans(text, year).last() else {
+        return text.to_string();
+    };
+    let without = format!("{}{}", &text[..start], &text[end..]);
+    if has("[\\p{L}\\p{N}]", &without) {
+        without
+    } else {
+        text.to_string()
+    }
+}
+
+/// Cut a file name / caption at the LAST `\b{year}\b` token: from there on is
+/// the release-year tail and its tags, which are not title text. Cutting at the
+/// FIRST occurrence erased a title that begins with or repeats its own year.
+///
+/// `target_is_year` is the special case of a film whose cleaned title IS the
+/// year (`1984`, `2012`): a SOLE occurrence of that year in the file name is
+/// both the title and its release year and is kept (`1984.1080p.mkv`). When it
+/// appears 2+ times (`1984.1984.1080p.mkv`) the last one is the release year
+/// and is cut. Every other film's name must still equal the target, so
+/// `1984.1956.1080p.mkv` and `1984.1985.1080p.mkv` stay rejected.
+fn cut_at_last_year_token(text: &str, year: &str, target_is_year: bool) -> String {
+    let spans = year_token_spans(text, year);
+    let Some(&(start, _)) = spans.last() else {
+        return text.to_string();
+    };
+    if target_is_year && spans.len() == 1 {
+        return text.to_string();
+    }
+    text[..start].to_string()
+}
+
 /// Port of `fd_movie_file_matches_title()` (backend.php:8896).
 ///
 /// Rule order is load-bearing: the year guard runs FIRST, then the strict
@@ -1489,7 +1541,7 @@ pub fn movie_file_matches_title(
     clean_target = replace_all("\\s*&\\s*", &clean_target, " and ");
     clean_target = replace_all(TARGET_TAGS, &clean_target, " ");
     if !sy.is_empty() {
-        clean_target = replace_all(&format!("\\b{}\\b", escape(sy)), &clean_target, " ");
+        clean_target = strip_last_year_token(&clean_target, sy);
     }
     let no_apos_target = norm_words(&replace_all("['’`]", &clean_target, ""));
     let clean_target = squash(&replace_all("[^\\p{L}\\p{N}\\s]", &clean_target, " "));
@@ -1497,6 +1549,9 @@ pub fn movie_file_matches_title(
     if target_lower.is_empty() {
         target_lower = norm_words(st);
     }
+    // The film's own name IS its release year (`1984`, `2012`): a sole
+    // occurrence of the year in a file name/caption is kept as title text.
+    let target_is_year = !sy.is_empty() && target_lower == norm_words(sy);
 
     // 2a. Alternate-title (AKA) target, when the caller supplied one.
     let mut aka_lower = String::new();
@@ -1506,7 +1561,7 @@ pub fn movie_file_matches_title(
         clean_aka = replace_all("\\s*&\\s*", &clean_aka, " and ");
         clean_aka = replace_all(TARGET_TAGS, &clean_aka, " ");
         if !sy.is_empty() {
-            clean_aka = replace_all(&format!("\\b{}\\b", escape(sy)), &clean_aka, " ");
+            clean_aka = strip_last_year_token(&clean_aka, sy);
         }
         no_apos_aka_lower = norm_words(&replace_all("['’`]", &clean_aka, ""));
         clean_aka = squash(&replace_all("[^\\p{L}\\p{N}\\s]", &clean_aka, " "));
@@ -1530,7 +1585,7 @@ pub fn movie_file_matches_title(
             let cap_clean_norm = strip_split_parts(&cap_clean_norm, named_part);
             let mut base_cap = replace_all(RELEASE_TAGS, &cap_clean_norm, "");
             if !sy.is_empty() {
-                base_cap = replace_all(&format!("\\b{}\\b.*", escape(sy)), &base_cap, "");
+                base_cap = cut_at_last_year_token(&base_cap, sy, target_is_year);
             } else {
                 base_cap = replace_all("\\b(?:19\\d{2}|20\\d{2})\\b.*", &base_cap, "");
             }
@@ -1579,7 +1634,7 @@ pub fn movie_file_matches_title(
     );
     let mut base_f = replace_all(RELEASE_TAGS, &f_without_split, "");
     if !sy.is_empty() {
-        base_f = replace_all(&format!("\\b{}\\b.*", escape(sy)), &base_f, "");
+        base_f = cut_at_last_year_token(&base_f, sy, target_is_year);
     }
     if !has("\\b(19\\d{2}|20\\d{2})\\b", &target_lower) {
         base_f = replace_all("\\b(?:19\\d{2}|20\\d{2})\\b.*", &base_f, "");
@@ -2966,6 +3021,113 @@ mod tests {
         );
         // An unknown searched year never gates.
         assert_eq!(movie_year_tier(file, "", ""), YearTier::NoEvidence);
+    }
+
+    /* a title that IS the release year: 1984, 2012 --------------------------- */
+
+    // pm:post:20109 / pm:post:8798796268 — the origin returns the right 1984
+    // files, but the matcher removed every occurrence of the searched year from
+    // the target (`1984 1984 • Movie` -> "") and cut the file name at its FIRST
+    // year, so the title erased itself and the route answered zero streams.
+    #[test]
+    fn movie_matches_a_title_that_is_the_release_year() {
+        let title = "1984 1984 • Movie";
+        for file in [
+            "1984.1984.1080P.Dual.Lat.CinePolar.mp4",
+            "1984.1984.720P.Dual.Lat.CinePolar.mp4",
+            "1984.1984.720p.mkv",
+        ] {
+            assert!(
+                movie_file_matches_title(file, title, "1984", "", ""),
+                "a file carrying the title year twice must match {title}: {file}"
+            );
+        }
+        // A film whose title is the year may have the year ONCE: it is both the
+        // title and the release year (`1984.1080p.mkv`). That applies to the
+        // decorated title and to a bare single-year title.
+        for t in ["1984 • Movie", "1984", title] {
+            assert!(
+                movie_file_matches_title("1984.1080p.mkv", t, "1984", "", ""),
+                "the single year in the file name is the title: {t}"
+            );
+        }
+        // 2012 repeats for the same reason, with a WEB-DL tag after the year.
+        assert!(movie_file_matches_title(
+            "2012.2012.1080p.WEB-DL.mkv",
+            "2012 2012 • Movie",
+            "2012",
+            "",
+            ""
+        ));
+        // The caption takes the same path: a sole year is kept for a year-named
+        // film, a repeated year is cut at the LAST occurrence.
+        assert!(
+            movie_file_matches_title("Video.1080p.mp4", "1984 • Movie", "1984", "1984 1080p", ""),
+            "a sole caption year is the title of the 1984 film"
+        );
+        assert!(
+            movie_file_matches_title(
+                "Video.1080p.mp4",
+                title,
+                "1984",
+                "1984 1984 1080p",
+                ""
+            ),
+            "a repeated caption year leaves the title year behind"
+        );
+    }
+
+    // The year-title exception must not admit a DIFFERENT film that merely
+    // carries those years: only the exact title is allowed to equal the year.
+    #[test]
+    fn movie_year_named_title_still_rejects_other_films_and_years() {
+        for (file, title, year) in [
+            (
+                "Kalakalappu.2012.2012.720p.mkv",
+                "2012 2012 • Movie",
+                "2012",
+            ),
+            ("1984.1956.1080p.mkv", "1984 1984 • Movie", "1984"),
+            ("1984.1985.1080p.mkv", "1984 1984 • Movie", "1984"),
+        ] {
+            assert!(
+                !movie_file_matches_title(file, title, year, "", ""),
+                "LEAK: {file} is not {title} ({year})"
+            );
+        }
+        for (caption, title, year) in [
+            ("Kalakalappu 2012 2012 720p.mkv", "2012 2012 • Movie", "2012"),
+            ("1984 1956 1080p", "1984 1984 • Movie", "1984"),
+        ] {
+            assert!(
+                !movie_file_matches_title("Video.1080p.mp4", title, year, caption, ""),
+                "LEAK: caption {caption:?} is not {title} ({year})"
+            );
+        }
+    }
+
+    // Titles with a year embedded in the film's name still keep that year while
+    // the trailing release year is removed (commit c28fc55).
+    #[test]
+    fn movie_title_embedded_year_still_matches_after_release_year() {
+        for (file, title, year) in [
+            (
+                "Dilan.1990.2018.1080p.mkv",
+                "Dilan 1990 2018 • Movie",
+                "2018",
+            ),
+            ("1917.2019.1080p.mkv", "1917 2019 • Movie", "2019"),
+            (
+                "Blade.Runner.2049.2017.1080p.mkv",
+                "Blade Runner 2049 2017 • Movie",
+                "2017",
+            ),
+        ] {
+            assert!(
+                movie_file_matches_title(file, title, year, "", ""),
+                "{file} must match {title} ({year})"
+            );
+        }
     }
 
     // The control: a title whose only files carry an imprecise year still gets

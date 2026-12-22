@@ -55,6 +55,9 @@ const BYTES_PER_SHARD: usize = 8 * 1024 * 1024;
 /// `\u{1f}` cannot appear in a URL, a short code or a bot id, so prefix and key can
 /// never collide (`resolve:abc` vs `resolve:a` + `bc`).
 const SEP: char = '\u{1f}';
+/// redb's default read/write cache is 1 GiB. This cache stores JSON that is
+/// already budgeted in L1; a 64 MiB read cache is enough and keeps idle RSS low.
+const L2_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 fn now() -> i64 {
     crate::storage::now()
@@ -312,10 +315,12 @@ impl L2 {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let mut builder = Database::builder();
+        builder.set_cache_size(L2_CACHE_BYTES);
         let opened = if path.is_file() {
-            Database::open(path)
+            builder.open(path)
         } else {
-            Database::create(path)
+            builder.create(path)
         };
         match opened {
             Ok(db) => Ok(Self { db }),

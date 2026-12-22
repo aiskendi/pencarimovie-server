@@ -847,6 +847,19 @@ mod tests {
     }
 
     #[test]
+    fn l1_byte_budget_drops_oversized_value() {
+        let c = L1::new(512);
+        let t = crate::storage::now();
+        let big = "x".repeat(BYTES_PER_SHARD + 1024);
+        c.put("big", &json!({"v": big}), t + 600, t + 600);
+        assert!(c.len() <= 1);
+        assert!(
+            c.get("big").is_none(),
+            "a value above the per-shard byte budget must not stay resident"
+        );
+    }
+
+    #[test]
     fn prefixes_are_isolated_and_clearable() {
         let c = L1::new(64);
         let t = crate::storage::now();

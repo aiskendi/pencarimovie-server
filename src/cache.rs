@@ -49,6 +49,9 @@ const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("cache");
 const SHARDS: usize = 16;
 /// 512 per shard ⇒ ~8k entries (~2–4 MB of the JSON sizes this app caches).
 const CAP_PER_SHARD: usize = 512;
+/// Stream-list and catalog JSON values are much larger than the old estimate.
+/// Bound each shard by approximate value bytes as well as entry count.
+const BYTES_PER_SHARD: usize = 8 * 1024 * 1024;
 /// `\u{1f}` cannot appear in a URL, a short code or a bot id, so prefix and key can
 /// never collide (`resolve:abc` vs `resolve:a` + `bc`).
 const SEP: char = '\u{1f}';
@@ -90,11 +93,13 @@ struct Slot {
     v: Arc<Value>,
     exp: i64,
     hard: i64,
+    bytes: usize,
 }
 
 struct L1 {
     shards: Vec<Mutex<HashMap<String, Slot>>>,
     cap: usize,
+    bytes_cap: usize,
 }
 
 impl L1 {
@@ -103,7 +108,29 @@ impl L1 {
         for _ in 0..SHARDS {
             shards.push(Mutex::new(HashMap::new()));
         }
-        Self { shards, cap }
+        Self {
+            shards,
+            cap,
+            bytes_cap: BYTES_PER_SHARD,
+        }
+    }
+
+    fn approx_bytes(v: &Value) -> usize {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+            Value::String(s) => s.len() + 24,
+            Value::Array(a) => 16 + a.iter().map(Self::approx_bytes).sum::<usize>(),
+            Value::Object(o) => {
+                16 + o
+                    .iter()
+                    .map(|(k, v)| k.len() + 24 + Self::approx_bytes(v))
+                    .sum::<usize>()
+            }
+        }
+    }
+
+    fn shard_bytes(g: &HashMap<String, Slot>) -> usize {
+        g.values().map(|s| s.bytes).sum()
     }
 
     fn shard(&self, full: &str) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
@@ -144,31 +171,35 @@ impl L1 {
 
     fn put(&self, full: &str, v: &Value, exp: i64, hard: i64) -> Arc<Value> {
         let arc = Arc::new(v.clone());
+        let bytes = Self::approx_bytes(v);
         let t = now();
         let mut g = self.shard(full);
-        if !g.contains_key(full) && g.len() >= self.cap {
-            // Cheap eviction: drop what is already dead; if the shard is still full,
-            // remove a quarter of it, soonest-deadline first.
-            g.retain(|_, s| s.hard > t);
-            if g.len() >= self.cap {
-                let mut doomed: Vec<(i64, String)> =
-                    g.iter().map(|(k, s)| (s.hard, k.clone())).collect();
-                doomed.sort_unstable_by_key(|(hard, _)| *hard);
-                let take = (self.cap / 4).max(1).min(doomed.len());
-                for (_, k) in doomed.into_iter().take(take) {
-                    g.remove(&k);
-                    EVICTIONS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
         g.insert(
             full.to_string(),
             Slot {
                 v: arc.clone(),
                 exp,
                 hard,
+                bytes,
             },
         );
+        // Only evict when the shard is actually over budget: expired entries
+        // remain readable as stale until a read/sweep or pressure removes them.
+        while !g.is_empty() && (g.len() > self.cap || Self::shard_bytes(&g) > self.bytes_cap) {
+            if g.values().any(|s| s.hard <= t) {
+                g.retain(|_, s| s.hard > t);
+                continue;
+            }
+            let Some(key) = g
+                .iter()
+                .min_by_key(|(_, s)| s.hard)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            g.remove(&key);
+            EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        }
         arc
     }
 

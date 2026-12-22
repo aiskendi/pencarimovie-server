@@ -51,13 +51,13 @@ const SHARDS: usize = 16;
 const CAP_PER_SHARD: usize = 512;
 /// Stream-list and catalog JSON values are much larger than the old estimate.
 /// Bound each shard by approximate value bytes as well as entry count.
-const BYTES_PER_SHARD: usize = 8 * 1024 * 1024;
+const BYTES_PER_SHARD: usize = 4 * 1024 * 1024;
 /// `\u{1f}` cannot appear in a URL, a short code or a bot id, so prefix and key can
 /// never collide (`resolve:abc` vs `resolve:a` + `bc`).
 const SEP: char = '\u{1f}';
 /// redb's default read/write cache is 1 GiB. This cache stores JSON that is
-/// already budgeted in L1; a 64 MiB read cache is enough and keeps idle RSS low.
-const L2_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// already budgeted in L1; a 32 MiB read cache is enough and keeps idle RSS low.
+const L2_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 fn now() -> i64 {
     crate::storage::now()

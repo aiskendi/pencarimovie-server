@@ -2551,6 +2551,10 @@ fn zip_bad() -> &'static std::sync::Mutex<std::collections::HashMap<String, std:
 fn mark_zip_bad(parts: &[SplitPart]) {
     let now = std::time::Instant::now();
     if let Ok(mut m) = zip_bad().lock() {
+        m.retain(|_, t| t.elapsed().as_secs() < 3600);
+        if m.len() >= 4096 {
+            m.clear();
+        }
         for p in parts {
             m.insert(p.short_code.clone(), now);
         }
@@ -3843,6 +3847,12 @@ fn log_allowed(key: &str, every_ms: u64) -> bool {
         Err(_) => return true,
     };
     let now = std::time::Instant::now();
+    if g.len() >= 4096 {
+        g.retain(|_, t| now.duration_since(*t).as_secs() < 3600);
+        if g.len() >= 4096 {
+            g.clear();
+        }
+    }
     match g.get(key) {
         Some(t) if now.duration_since(*t).as_millis() < every_ms as u128 => false,
         _ => {

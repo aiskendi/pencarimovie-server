@@ -1109,12 +1109,11 @@ pub fn post_year(post: &Value) -> String {
         }
     }
     // Fall back to the year embedded in the title ("The Boy 2026 • Movie").
+    // The LAST year is the release year: the film name itself can contain a year
+    // ("Dilan 1990 2018 • Movie", "Blade Runner 2049 2017 • Movie").
     let title = post_title(post);
-    if let Some(caps) = fancy_regex::Regex::new(r"\b(19\d{2}|20\d{2})\b")
-        .ok()
-        .and_then(|re| re.captures(&title).ok().flatten())
-    {
-        if let Some(m) = caps.get(1) {
+    if let Ok(re) = fancy_regex::Regex::new(r"\b(19\d{2}|20\d{2})\b") {
+        if let Some(m) = re.find_iter(&title).flatten().last() {
             return m.as_str().to_string();
         }
     }
@@ -1345,6 +1344,8 @@ mod tests {
     fn post_year_from_title_or_field() {
         let p = serde_json::json!({"title": "The Boy 2026 • Movie"});
         assert_eq!(post_year(&p), "2026");
+        let p = serde_json::json!({"title": "Dilan 1990 2018 • Movie"});
+        assert_eq!(post_year(&p), "2018", "the release year is the last year in the title");
         let p = serde_json::json!({"title": "Something", "year": "2011"});
         assert_eq!(post_year(&p), "2011");
         let p = serde_json::json!({"title": "No Year Here"});

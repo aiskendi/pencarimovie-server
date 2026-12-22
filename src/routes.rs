@@ -4000,6 +4000,20 @@ fn first_year_of(s: &str) -> String {
     String::new()
 }
 
+/// The last 4-digit year in a string. Catalogue titles can carry a year that is
+/// part of the film name before the release year ("Dilan 1990 2018", "Blade
+/// Runner 2049 2017"); the release year is the last one.
+fn last_year_of(s: &str) -> String {
+    let Ok(re) = fancy_regex::Regex::new(r"\b(19\d{2}|20\d{2})\b") else {
+        return String::new();
+    };
+    re.find_iter(s)
+        .flatten()
+        .last()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
 /// `tt…` / `tmdb:…` / `kitsu:…` / `mal:…` / `tvdb:…` / `anilist:…` /
 /// `tvmaze:…` — identity lookup, origin title search, matcher. Returns `None`
 /// when the id shape is not one of ours.
@@ -7453,13 +7467,13 @@ fn post_release_year(post: &Value) -> String {
             }
         }
     }
-    let hay = format!("{} {}", jstr(post, "title"), jstr(post, "date"));
-    if let Ok(re) = fancy_regex::Regex::new("\\b(19\\d{2}|20\\d{2})\\b") {
-        if let Ok(Some(m)) = re.captures(&hay) {
-            if let Some(g) = m.get(1) {
-                return g.as_str().to_string();
-            }
-        }
+    let title_year = last_year_of(&jstr(post, "title"));
+    if !title_year.is_empty() {
+        return title_year;
+    }
+    let date_year = first_year_of(&jstr(post, "date"));
+    if !date_year.is_empty() {
+        return date_year;
     }
     String::new()
 }
@@ -13077,6 +13091,30 @@ mod tests {
         );
         let nothing = serde_json::json!({"title": "Untitled"});
         assert_eq!(series_released_anchor(&nothing), None);
+    }
+
+    #[test]
+    fn post_release_year_uses_the_last_title_year_not_the_post_date() {
+        let post = serde_json::json!({
+            "title": "Dilan 1990 2018 • Movie",
+            "date": "2026-05-06 04:47:45"
+        });
+        assert_eq!(post_release_year(&post), "2018");
+        let post = serde_json::json!({
+            "title": "Dilan 1991 2019 • Movie",
+            "date": "2020-08-09 13:05:32"
+        });
+        assert_eq!(post_release_year(&post), "2019");
+        let post = serde_json::json!({
+            "title": "Dilan ITB 1997 2026 • Movie",
+            "date": "2026-05-06 04:47:45"
+        });
+        assert_eq!(post_release_year(&post), "2026");
+        let post = serde_json::json!({
+            "title": "Untitled",
+            "date": "2024-02-19 20:01:04"
+        });
+        assert_eq!(post_release_year(&post), "2024");
     }
 
     #[test]

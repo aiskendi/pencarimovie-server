@@ -2216,9 +2216,21 @@ pub async fn auto_provision_guest(
 ///
 /// Costs one origin lease when the lane has no usable session, which is why the
 /// caller runs this detached and per lane.
+fn lane_provision_gate() -> &'static tokio::sync::Semaphore {
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
 pub async fn provision_lane(
     lane: &std::sync::Arc<crate::lanes::Lane>,
 ) -> Result<ProvisionResult, String> {
+    // Every lane lease is a `provision-session` request plus a Telegram login.
+    // With 21 lanes on Windows, firing them in parallel hit the origin's rate
+    // limit (HTTP 429) and left most lanes without a bot. Serialize them.
+    let _permit = lane_provision_gate()
+        .acquire()
+        .await
+        .map_err(|_| "lane provision gate closed".to_string())?;
     let stored = lane.bot_id();
     if !stored.is_empty() && !is_bot_dead(&stored) && crate::telegram::has_session_file(&stored) {
         match lane.pool.boot(&stored, None).await {

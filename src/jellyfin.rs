@@ -2599,34 +2599,34 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
         ));
     }
     if pl == "/branding/splashscreen" {
-        return Some(
+        return Some(crate::respond::allow_private_network(
             Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .body(Body::empty())
                 .unwrap_or_else(|_| unauthorized()),
-        );
+        ));
     }
     if pl.starts_with("/sessions/playing") && m == "POST" {
         if let Err(r) = require_session(ctx) {
             return Some(r);
         }
-        return Some(
+        return Some(crate::respond::allow_private_network(
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(Body::empty())
                 .unwrap_or_else(|_| unauthorized()),
-        );
+        ));
     }
     if pl == "/sessions/capabilities/full" && m == "POST" {
         if let Err(r) = require_session(ctx) {
             return Some(r);
         }
-        return Some(
+        return Some(crate::respond::allow_private_network(
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(Body::empty())
                 .unwrap_or_else(|_| unauthorized()),
-        );
+        ));
     }
     if pl == "/system/endpoint" && m == "GET" {
         return Some(json_response(200, &json!({"IsLocal": true, "IsInNetwork": true})));

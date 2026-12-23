@@ -2103,6 +2103,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let _ = STATE.set(state.clone());
+    // Safety net for lanes whose session disappeared without a download verdict
+    // (bounded boot retries cannot heal a lane that never receives traffic).
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(120));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            crate::session::reprovision_missing_lanes().await;
+        }
+    });
     // One fallback handles every path, exactly like backend.php's dispatch block.
     let app = Router::new().fallback(serve_all);
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;

@@ -2349,6 +2349,43 @@ fn lane_heal_wait(api_id: i32) -> Result<(), u64> {
     Ok(())
 }
 
+/// Periodic safety net for lanes that lost their session outside a traffic
+/// verdict. The boot retry loop is bounded and a no_session lane never receives
+/// a download failure, so without this watchdog it stays stranded until restart.
+pub async fn reprovision_missing_lanes() {
+    let Some(reg) = crate::lanes::registry() else {
+        return;
+    };
+    let default = reg.default_lane();
+    for lane in reg.lanes().into_iter().skip(1) {
+        if std::sync::Arc::ptr_eq(&lane, &default) {
+            continue;
+        }
+        if !matches!(lane.state(), "no_session" | "no_bot") {
+            continue;
+        }
+        if lane_heal_wait(lane.api_id).is_err() {
+            continue;
+        }
+        tokio::spawn(async move {
+            match provision_lane(&lane).await {
+                Ok(res) => log(
+                    "lane watchdog provisioned a bot",
+                    &serde_json::json!({
+                        "api_id": lane.api_id,
+                        "bot_id": res.bot_id,
+                        "username": res.bot_username,
+                    }),
+                ),
+                Err(e) => log(
+                    "lane watchdog provision failed",
+                    &serde_json::json!({"api_id": lane.api_id, "error": e}),
+                ),
+            }
+        });
+    }
+}
+
 /// AUTO-HEAL: an api_id lane is bound to a bot the origin just deactivated.
 ///
 /// A lane's bot lives in `api_ids.json` (`bot_id`) and deliberately NOT in

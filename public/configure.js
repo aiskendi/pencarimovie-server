@@ -444,8 +444,6 @@
     $("configMeta").textContent = code.length + " chars, " + Object.keys(state.stream).length + " filter override(s)";
     var jellyfinUser = $("jellyfinUser");
     if (jellyfinUser) jellyfinUser.value = "pencarimovie." + code;
-    var jellyfinBtn = $("jellyfinInstallBtn");
-    if (jellyfinBtn) jellyfinBtn.href = window.location.origin + "/web/index.html";
     try { localStorage.setItem("pm.public.last", code); } catch (e) {}
   }
 

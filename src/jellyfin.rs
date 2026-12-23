@@ -2202,7 +2202,13 @@ fn handle_login(ctx: &ReqCtx, body: &str) -> Response {
         "Client": sess.client,
         "ApplicationVersion": sess.version,
         "ServerId": c.server_id,
+        "AdditionalUsers": [],
+        "LastActivityDate": "1970-01-01T00:00:00Z",
+        "LastPlaybackCheckIn": "1970-01-01T00:00:00Z",
+        "SupportsMediaControl": false,
         "SupportsRemoteControl": false,
+        "HasCustomDeviceName": false,
+        "SupportedCommands": [],
         "PlayableMediaTypes": ["Video"],
         "IsActive": true,
     });

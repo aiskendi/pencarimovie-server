@@ -999,17 +999,21 @@ fn user_object(c: &Creds) -> Value {
     user
 }
 
-fn public_user_object(c: &Creds) -> Value {
-    let node_public = crate::config::public_mode();
+fn jf_passwordless(ctx: &ReqCtx) -> bool {
+    crate::config::public_mode() || crate::auth::is_local_request(ctx)
+}
+
+fn public_user_object(ctx: &ReqCtx, c: &Creds) -> Value {
+    let no_password = jf_passwordless(ctx);
     json!({
         "Name": "PencariMovie",
         "ServerId": c.server_id,
         "ServerName": "PencariMovie",
         "Id": c.user_id,
-        "HasPassword": !node_public,
-        "HasConfiguredPassword": !node_public,
+        "HasPassword": !no_password,
+        "HasConfiguredPassword": !no_password,
         "HasConfiguredEasyPassword": false,
-        "EnableAutoLogin": node_public,
+        "EnableAutoLogin": no_password,
         "LastLoginDate": null,
         "LastActivityDate": null,
         "PrimaryImageTag": null,
@@ -1052,9 +1056,9 @@ fn user_object_for(c: &Creds, uid: &str, name: &str, has_password: bool) -> Valu
     user
 }
 
-fn session_user_object(c: &Creds, sess: &JfSession) -> Value {
+fn session_user_object(ctx: &ReqCtx, c: &Creds, sess: &JfSession) -> Value {
     let name = if sess.username.is_empty() { c.username.as_str() } else { sess.username.as_str() };
-    user_object_for(c, &sess.user_id, name, !crate::config::public_mode())
+    user_object_for(c, &sess.user_id, name, !jf_passwordless(ctx))
 }
 
 fn ctx_with_session_profile(ctx: &ReqCtx, sess: &JfSession) -> ReqCtx {
@@ -2178,7 +2182,7 @@ fn handle_login(ctx: &ReqCtx, body: &str) -> Response {
     if username.len() > 8192 {
         return json_response(400, &json!({"error": "Username is too long"}));
     }
-    let node_public = crate::config::public_mode();
+    let node_public = jf_passwordless(ctx);
     let profile_code = profile_code_from_username(&username);
     if !node_public {
         let allowed_user = username.eq_ignore_ascii_case(&c.username) || profile_code.is_some();
@@ -2684,7 +2688,7 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
         let Some(c) = load_creds(false) else {
             return Some(unauthorized());
         };
-        return Some(json_response(200, &json!([session_user_object(&c, &sess)])));
+        return Some(json_response(200, &json!([session_user_object(ctx, &c, &sess)])));
     }
     if (pl == "/items/filters" || pl == "/items/filters2") && m == "GET" {
         return Some(json_response(
@@ -2750,7 +2754,7 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
         let Some(c) = load_creds(true) else {
             return Some(json_response(500, &json!({"error": "Credentials unavailable"})));
         };
-        return Some(json_response(200, &json!([public_user_object(&c)])));
+        return Some(json_response(200, &json!([public_user_object(ctx, &c)])));
     }
     if pl == "/users/authenticatebyname" && m == "POST" {
         if let Some(key) = crate::ratelimit::client_key(ctx) {
@@ -2829,7 +2833,7 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
             let Some(c) = load_creds(false) else {
                 return Some(unauthorized());
             };
-            return Some(json_response(200, &session_user_object(&c, &sess)));
+            return Some(json_response(200, &session_user_object(ctx, &c, &sess)));
         }
         if s.len() >= 2 && s[1].eq_ignore_ascii_case("configuration") && m == "GET" {
             return Some(json_response(
@@ -2854,7 +2858,7 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
                 let Some(c) = load_creds(false) else {
                     return Some(unauthorized());
                 };
-                return Some(json_response(200, &session_user_object(&c, &sess)));
+                return Some(json_response(200, &session_user_object(ctx, &c, &sess)));
             }
             if s.len() >= 3 && s[2].eq_ignore_ascii_case("views") && m == "GET" {
                 let Some(c) = load_creds(false) else {

@@ -2257,6 +2257,8 @@ fn handle_login(ctx: &ReqCtx, body: &str) -> Response {
 }
 
 async fn build_media_sources(state: &Arc<AppState>, ctx: &ReqCtx, item_id: &str, sess: &JfSession) -> Vec<Value> {
+    let canonical_id = normalize_id(item_id);
+    let item_id = canonical_id.as_str();
     let Some(entry) = index_get(item_id) else {
         return Vec::new();
     };

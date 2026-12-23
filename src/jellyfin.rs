@@ -1432,7 +1432,17 @@ async fn collect_parent_items(
             "series" => {
                 let tree = series_tree(ctx, &entry, uid).await;
                 if recursive {
-                    out = tree.episodes.into_iter().map(|(_, v)| v).collect();
+                    let wants_seasons = include
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case("season"));
+                    let wants_episodes = include
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case("episode"));
+                    if wants_seasons && !wants_episodes {
+                        out = tree.seasons.into_iter().map(|(_, v)| v).collect();
+                    } else {
+                        out = tree.episodes.into_iter().map(|(_, v)| v).collect();
+                    }
                 } else {
                     out = tree.seasons.into_iter().map(|(_, v)| v).collect();
                 }

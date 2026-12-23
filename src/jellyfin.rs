@@ -2482,33 +2482,36 @@ fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
         parts.push(part);
     }
     let is_head = method.eq_ignore_ascii_case("HEAD");
-    let mut path = storage_path("webclient");
-    for part in &parts {
-        path.push(part);
-    }
-    if path.is_dir() {
-        path.push("index.html");
-    }
-    let (file, ctype, cache) = match std::fs::read(&path) {
-        Ok(b) => {
-            let ctype = crate::routes::content_type_for(&path);
-            let last = parts.last().copied().unwrap_or("");
-            let cache = if last.is_empty() || last == "index.html" || last == "config.json" {
-                "no-cache"
-            } else {
-                "public, max-age=3600"
-            };
-            (b, ctype, cache)
+    let rel = if parts.is_empty() {
+        "index.html".to_string()
+    } else {
+        parts.join("/")
+    };
+    let asset = format!("web/{}", rel);
+    let mut file = crate::assets::get(&asset);
+    let mut is_index = rel == "index.html";
+    if file.is_none() {
+        // SPA fallback for /web/ paths without a file extension.
+        let has_ext = parts.last().map(|x| x.contains('.')).unwrap_or(false);
+        if !has_ext {
+            file = crate::assets::get("web/index.html");
+            is_index = true;
         }
-        Err(_) => {
-            // SPA fallback for /web/ paths without a file extension.
-            let has_ext = parts.last().map(|x| x.contains('.')).unwrap_or(false);
-            let index = storage_path("webclient").join("index.html");
-            match std::fs::read(&index) {
-                Ok(b) if !has_ext => (b, "text/html; charset=utf-8", "no-cache"),
-                _ => return not_found_json(),
-            }
-        }
+    }
+    let Some(file) = file else {
+        return not_found_json();
+    };
+    let ctype = if is_index {
+        "text/html; charset=utf-8"
+    } else if rel.ends_with(".webmanifest") {
+        "application/manifest+json"
+    } else {
+        crate::routes::content_type_for(std::path::Path::new(&rel))
+    };
+    let cache = if is_index || rel.ends_with(".webmanifest") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
     };
     let len = file.len();
     let body = if is_head { Body::empty() } else { Body::from(file) };
@@ -2539,7 +2542,7 @@ pub async fn handle(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &st
         };
     if p == "/"
         && (m == "HEAD" || android_webview)
-        && storage_path("webclient").join("index.html").is_file()
+        && crate::assets::get("web/index.html").is_some()
     {
         let resp = redirect("/web/index.html");
         jf_log(ctx, &m, &p, resp.status().as_u16());

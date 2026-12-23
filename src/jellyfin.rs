@@ -2525,10 +2525,22 @@ fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
 pub async fn handle(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &str) -> Option<Response> {
     let p = ctx.path.clone();
     let m = method.to_uppercase();
-    // Jellyfin Desktop resolves a server by issuing HEAD on its root, following
-    // the redirect to the server-hosted web client. Normal GET "/" stays the
-    // PencariMovie dashboard.
-    if p == "/" && m == "HEAD" && storage_path("webclient").join("index.html").is_file() {
+    // Jellyfin Desktop resolves a server by issuing HEAD on its root. Jellyfin
+    // for Android is a WebView app and loads "/" after server discovery, so it
+    // must get the web client too. Normal browser GET "/" stays the PencariMovie
+    // dashboard.
+    let android_webview = p == "/"
+        && m == "GET"
+        && {
+            let ua = ctx.hdr("user-agent").to_ascii_lowercase();
+            ua.contains("jellyfin")
+                || (ua.contains("android")
+                    && (ua.contains("; wv") || ua.contains("version/4.0")))
+        };
+    if p == "/"
+        && (m == "HEAD" || android_webview)
+        && storage_path("webclient").join("index.html").is_file()
+    {
         let resp = redirect("/web/index.html");
         jf_log(ctx, &m, &p, resp.status().as_u16());
         return Some(resp);

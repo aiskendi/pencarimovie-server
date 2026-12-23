@@ -2815,7 +2815,7 @@ class PencariMovieApp {
               ? (hasBot ? "disabled — its bot is kept" : "disabled — not verified yet")
               : hasBot
                 ? "bot " + (botName || (botUser ? "@" + botUser : botId))
-                : "no bot yet — one is leased on the next start"
+                : "no bot yet — waiting for bot provisioning"
           );
           bits.push(state + (mbps ? " · " + mbps + " MB/s" : ""));
           if (r.source === "origin") bits.push("from server pool");

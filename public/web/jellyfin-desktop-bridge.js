@@ -1,0 +1,241 @@
+(function () {
+  'use strict';
+  var TAG = '[jellyfin-desktop-bridge]';
+  if (typeof Document === 'undefined' || !Document.prototype) return;
+  var nativeCreate = Document.prototype.createElement;
+  if (nativeCreate.__pmJfDesktopBridge) return;
+
+  function hasNativeMpv() {
+    try {
+      if (!window.api || !window.api.player) return false;
+      var ns = window.NativeShell;
+      return !!ns && typeof ns.getPlugins === 'function' &&
+        ns.getPlugins().indexOf('mpvVideoPlayer') !== -1;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function fire(video, name) {
+    try { video.dispatchEvent(new Event(name)); } catch (e) {}
+  }
+
+  function connect(api, name, fn) {
+    try {
+      var signal = api[name];
+      if (signal && typeof signal.connect === 'function') signal.connect(fn);
+    } catch (e) {
+      console.warn(TAG, 'cannot connect', name, e);
+    }
+  }
+
+  function hook(video) {
+    if (video.__pmJfDesktopBridge || !hasNativeMpv()) return;
+    var api = window.api.player;
+    var src = '';
+    var loaded = false;
+    var paused = true;
+    var ended = false;
+    var cur = 0;
+    var dur = 0;
+    var ready = 0;
+    var err = null;
+    var vol = 1;
+    var muted = false;
+    var rate = 1;
+    var loadSeq = 0;
+    var ua = (window.jmpInfo && window.jmpInfo.userAgent) || navigator.userAgent;
+
+    function setError(message) {
+      err = { code: 2, message: String(message || 'Playback failed') };
+      ready = 0;
+      fire(video, 'error');
+    }
+
+    function stop() {
+      loadSeq++;
+      loaded = false;
+      paused = true;
+      ended = false;
+      ready = 0;
+      cur = 0;
+      dur = 0;
+      src = '';
+      try { api.stop(); } catch (e) {}
+    }
+
+    function setSource(raw) {
+      if (!raw) return;
+      try { api.stop(); } catch (e) {}
+      var seq = ++loadSeq;
+      var input = String(raw);
+      var start = 0;
+      var hash = input.indexOf('#t=');
+      if (hash !== -1) {
+        var parsed = parseFloat(input.slice(hash + 3));
+        if (isFinite(parsed)) start = parsed;
+        input = input.slice(0, hash);
+      }
+      src = String(raw);
+      loaded = false;
+      paused = false;
+      ended = false;
+      ready = 1;
+      cur = start;
+      dur = 0;
+      err = null;
+      try {
+        api.load(
+          input,
+          { startMilliseconds: Math.max(0, start * 1000), autoplay: true },
+          { type: 'video', headers: { 'User-Agent': ua }, metadata: {}, media: {} },
+          1,
+          -1,
+          function () {
+            if (seq !== loadSeq) return;
+            loaded = true;
+            ready = 3;
+            fire(video, 'loadedmetadata');
+            fire(video, 'canplay');
+          }
+        );
+      } catch (e) {
+        setError(e && e.message ? e.message : e);
+      }
+    }
+
+    function setVolume(value) {
+      var n = Number(value);
+      if (!isFinite(n)) return;
+      vol = Math.max(0, Math.min(1, n));
+      try { api.setVolume(Math.round(vol * 100)); } catch (e) {}
+    }
+
+    function setMuted(value) {
+      muted = !!value;
+      try { api.setMuted(muted); } catch (e) {}
+    }
+
+    function setRate(value) {
+      var n = Number(value);
+      if (!isFinite(n)) return;
+      rate = n;
+      try { api.setPlaybackRate(rate * 1000); } catch (e) {}
+      try { if (api.notifyRateChange) api.notifyRateChange(rate); } catch (e) {}
+    }
+
+    connect(api, 'playing', function () {
+      paused = false;
+      ended = false;
+      ready = 3;
+      fire(video, 'playing');
+      fire(video, 'canplay');
+      try { api.setVideoRectangle(0, 0, 0, 0); } catch (e) {}
+    });
+    connect(api, 'paused', function () {
+      paused = true;
+      fire(video, 'pause');
+    });
+    connect(api, 'positionUpdate', function (time) {
+      var n = Number(time);
+      if (isFinite(n)) cur = n / 1000;
+      fire(video, 'timeupdate');
+    });
+    connect(api, 'updateDuration', function (duration) {
+      var n = Number(duration);
+      if (isFinite(n)) dur = n / 1000;
+      fire(video, 'durationchange');
+    });
+    connect(api, 'finished', function () {
+      ended = true;
+      paused = true;
+      ready = 0;
+      fire(video, 'ended');
+    });
+    connect(api, 'error', function (message) { setError(message); });
+    connect(api, 'buffering', function (percent) {
+      var p = Number(percent);
+      if (isFinite(p) && p > 0) {
+        ready = 2;
+        fire(video, 'waiting');
+      } else {
+        ready = 3;
+        fire(video, 'canplay');
+      }
+    });
+
+    Object.defineProperty(video, 'src', {
+      configurable: true,
+      get: function () { return src; },
+      set: function (value) { setSource(value); }
+    });
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: function () { return cur; },
+      set: function (value) {
+        var n = Number(value);
+        if (!isFinite(n)) return;
+        cur = Math.max(0, n);
+        try { api.seekTo(Math.round(cur * 1000)); } catch (e) {}
+        fire(video, 'seeking');
+      }
+    });
+    Object.defineProperty(video, 'duration', { configurable: true, get: function () { return dur; } });
+    Object.defineProperty(video, 'paused', { configurable: true, get: function () { return paused; } });
+    Object.defineProperty(video, 'ended', { configurable: true, get: function () { return ended; } });
+    Object.defineProperty(video, 'readyState', { configurable: true, get: function () { return ready; } });
+    Object.defineProperty(video, 'error', { configurable: true, get: function () { return err; } });
+    Object.defineProperty(video, 'volume', {
+      configurable: true,
+      get: function () { return vol; },
+      set: setVolume
+    });
+    Object.defineProperty(video, 'muted', {
+      configurable: true,
+      get: function () { return muted; },
+      set: setMuted
+    });
+    Object.defineProperty(video, 'playbackRate', {
+      configurable: true,
+      get: function () { return rate; },
+      set: setRate
+    });
+
+    video.play = function () {
+      paused = false;
+      try { api.play(); } catch (e) {}
+      fire(video, 'play');
+      return Promise.resolve();
+    };
+    video.pause = function () {
+      paused = true;
+      try { api.pause(); } catch (e) {}
+      fire(video, 'pause');
+    };
+    video.load = function () { if (!src) stop(); };
+    var setAttr = video.setAttribute.bind(video);
+    video.setAttribute = function (name, value) {
+      if (String(name).toLowerCase() === 'src') setSource(String(value));
+      else setAttr(name, value);
+    };
+    var removeAttr = video.removeAttribute.bind(video);
+    video.removeAttribute = function (name) {
+      if (String(name).toLowerCase() === 'src') stop();
+      else removeAttr(name);
+    };
+    video.canPlayType = function () { return ''; };
+    video.__pmJfDesktopBridge = true;
+    console.info(TAG, 'mpv bridge attached');
+  }
+
+  Document.prototype.createElement = function (name) {
+    var element = nativeCreate.apply(this, arguments);
+    try {
+      if (String(name).toLowerCase() === 'video') hook(element);
+    } catch (e) {
+      console.warn(TAG, 'video hook failed', e);
+    }
+    return element;
+  };
+  Document.prototype.createElement.__pmJfDesktopBridge = true;
+})();

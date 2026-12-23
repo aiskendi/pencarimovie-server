@@ -2047,21 +2047,45 @@ async fn main() -> anyhow::Result<()> {
             let mut handles = Vec::new();
             for lane in all.into_iter().skip(1) {
                 handles.push(tokio::spawn(async move {
-                    match session::provision_lane(&lane).await {
-                        Ok(res) => {
-                            log::stderr_log(
-                                "lane bot ready",
-                                Some(&serde_json::json!({
-                                    "api_id": lane.api_id,
-                                    "bot_id": res.bot_id,
-                                    "username": res.bot_username,
-                                })),
-                            );
+                    for attempt in 1..=4 {
+                        match session::provision_lane(&lane).await {
+                            Ok(res) => {
+                                log::stderr_log(
+                                    "lane bot ready",
+                                    Some(&serde_json::json!({
+                                        "api_id": lane.api_id,
+                                        "bot_id": res.bot_id,
+                                        "username": res.bot_username,
+                                        "attempt": attempt,
+                                    })),
+                                );
+                                break;
+                            }
+                            Err(e) => {
+                                log::stderr_log(
+                                    "lane provision failed",
+                                    Some(&serde_json::json!({
+                                        "api_id": lane.api_id,
+                                        "attempt": attempt,
+                                        "error": e,
+                                    })),
+                                );
+                                if attempt == 4 {
+                                    break;
+                                }
+                                // A lane with no session is not usable, so it never
+                                // reaches the download-time heal path. Retry the
+                                // lease/login with backoff instead of stranding it
+                                // until the next process restart.
+                                tokio::time::sleep(std::time::Duration::from_secs(
+                                    15 * attempt as u64,
+                                ))
+                                .await;
+                                if !matches!(lane.state(), "no_session" | "no_bot") {
+                                    break;
+                                }
+                            }
                         }
-                        Err(e) => log::stderr_log(
-                            "lane provision failed",
-                            Some(&serde_json::json!({"api_id": lane.api_id, "error": e})),
-                        ),
                     }
                 }));
             }

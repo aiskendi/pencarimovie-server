@@ -1795,7 +1795,6 @@ dependencies = [
  "crypto_box",
  "ed25519-dalek",
  "fancy-regex",
- "flate2",
  "futures-util",
  "grammers-client",
  "grammers-session",

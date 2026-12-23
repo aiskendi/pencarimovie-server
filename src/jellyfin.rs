@@ -2463,67 +2463,7 @@ fn jf_log(ctx: &ReqCtx, method: &str, path: &str, status: u16) {
     }
 }
 
-static WEBCLIENT_EXTRACT: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn ensure_webclient() {
-    let dir = storage_path("webclient");
-    if dir.join("index.html").is_file() {
-        return;
-    }
-    let guard = WEBCLIENT_EXTRACT.get_or_init(|| Mutex::new(())).lock();
-    if dir.join("index.html").is_file() {
-        return;
-    }
-    let Some(gz) = crate::assets::get("jellyfin-web.gz") else {
-        return;
-    };
-    let mut raw = Vec::new();
-    if std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz), &mut raw).is_err()
-        || raw.len() < 8
-    {
-        return;
-    }
-    let mut mlen_bytes = [0u8; 8];
-    mlen_bytes.copy_from_slice(&raw[..8]);
-    let Some(meta_end) = 8usize.checked_add(u64::from_le_bytes(mlen_bytes) as usize) else {
-        return;
-    };
-    if meta_end > raw.len() {
-        return;
-    }
-    let entries: Vec<Value> = serde_json::from_slice(&raw[8..meta_end]).unwrap_or_default();
-    let data = &raw[meta_end..];
-    let _ = std::fs::create_dir_all(&dir);
-    for entry in entries {
-        let Some(rel) = entry.get("p").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if rel.is_empty()
-            || rel.starts_with('/')
-            || rel.contains('\\')
-            || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-        {
-            continue;
-        }
-        let off = entry.get("o").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
-        let len = entry.get("n").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
-        let Some(end) = off.checked_add(len) else {
-            continue;
-        };
-        if end > data.len() {
-            continue;
-        }
-        let target = dir.join(rel);
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(target, &data[off..end]);
-    }
-    drop(guard);
-}
-
 fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
-    ensure_webclient();
     let p = ctx.path.as_str();
     let rest = p.strip_prefix("/web").unwrap_or("");
     let decoded = crate::download::percent_decode(rest.trim_start_matches('/'));
@@ -2584,9 +2524,6 @@ pub async fn handle(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &st
     // Jellyfin Desktop resolves a server by issuing HEAD on its root, following
     // the redirect to the server-hosted web client. Normal GET "/" stays the
     // PencariMovie dashboard.
-    if p == "/" && m == "HEAD" {
-        ensure_webclient();
-    }
     if p == "/" && m == "HEAD" && storage_path("webclient").join("index.html").is_file() {
         let resp = redirect("/web/index.html");
         jf_log(ctx, &m, &p, resp.status().as_u16());

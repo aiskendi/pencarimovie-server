@@ -2316,6 +2316,35 @@ fn claim_lane_heal(bot_id: &str) -> Option<LaneHealClaim> {
     Some(LaneHealClaim(bot_id.to_string()))
 }
 
+/// Per-api-id backoff for automatic lane re-enrolment. The origin can hand out
+/// another bot that is also deactivated immediately; without this, every fresh
+/// `dest_dead` verdict leases a new bot in a tight loop.
+fn lane_heal_backoff() -> &'static std::sync::Mutex<std::collections::HashMap<i32, (u32, std::time::Instant)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i32, (u32, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lane_heal_wait(api_id: i32) -> Result<(), u64> {
+    let now = std::time::Instant::now();
+    let mut map = match lane_heal_backoff().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let entry = map.entry(api_id).or_insert((0, now));
+    if now < entry.1 {
+        return Err((entry.1 - now).as_secs().max(1));
+    }
+    if now.duration_since(entry.1).as_secs() > 3600 {
+        entry.0 = 0;
+    }
+    entry.0 = entry.0.saturating_add(1).min(6);
+    let delay = (15u64 << (entry.0 - 1).min(4)).min(300);
+    entry.1 = now + std::time::Duration::from_secs(delay);
+    Ok(())
+}
+
 /// AUTO-HEAL: an api_id lane is bound to a bot the origin just deactivated.
 ///
 /// A lane's bot lives in `api_ids.json` (`bot_id`) and deliberately NOT in
@@ -2352,6 +2381,17 @@ pub fn heal_lane_after_dead_bot(bot_id: &str, reason: &str) -> bool {
     let Some(claim) = claim_lane_heal(&id) else {
         return true;
     };
+    if let Err(wait_s) = lane_heal_wait(lane.api_id) {
+        log(
+            "lane auto-heal held back",
+            &serde_json::json!({
+                "api_id": lane.api_id,
+                "bot_id": id,
+                "retry_in_s": wait_s,
+            }),
+        );
+        return true;
+    }
     let is_default = std::sync::Arc::ptr_eq(&lane, &reg.default_lane());
     // Stop routing parts to it NOW, not when the lease lands: an empty lane is
     // already excluded by `has_bot()`. `cool_for(0)` is how the dashboard gets the

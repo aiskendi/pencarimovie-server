@@ -30,7 +30,7 @@ use crate::credentials::{save_api_secret, get_api_secret};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::httpc::{http_json, http_json_h};
+use crate::httpc::{http_json, http_json_h, http_json_h_status_body};
 use crate::log::log;
 use crate::storage::{now, storage_path};
 
@@ -2221,6 +2221,14 @@ fn lane_provision_gate() -> &'static tokio::sync::Semaphore {
     GATE.get_or_init(|| tokio::sync::Semaphore::new(1))
 }
 
+static PROVISION_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn provision_cooldown_remaining() -> i64 {
+    (PROVISION_COOLDOWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed) - crate::storage::now())
+        .max(0)
+}
+
 pub async fn provision_lane(
     lane: &std::sync::Arc<crate::lanes::Lane>,
 ) -> Result<ProvisionResult, String> {
@@ -2231,6 +2239,13 @@ pub async fn provision_lane(
         .acquire()
         .await
         .map_err(|_| "lane provision gate closed".to_string())?;
+    let cooldown = provision_cooldown_remaining();
+    if cooldown > 0 {
+        return Err(format!(
+            "provision-session rate limited; retry in {}s",
+            cooldown
+        ));
+    }
     let stored = lane.bot_id();
     if !stored.is_empty() && !is_bot_dead(&stored) && crate::telegram::has_session_file(&stored) {
         match lane.pool.boot(&stored, None).await {
@@ -2624,7 +2639,27 @@ async fn lease_guest_bot_with(
         // 20s, not 6: the origin measured 10s on the first request after a PHP
         // reload (cold opcache). Timing out there made the client re-lease and
         // burn a provision for a request that was going to succeed.
-        let resp = http_json_h(&url, &[], "GET", 20, &lease_headers).await;
+        let (resp, status) = http_json_h_status_body(&url, &[], "GET", 20, &lease_headers).await;
+        if status == 429 {
+            let wait = resp
+                .get("retry_after")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(60)
+                .clamp(15, 900);
+            PROVISION_COOLDOWN_UNTIL.store(
+                crate::storage::now() + wait,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            log(
+                "provision-session rate limited",
+                &serde_json::json!({"retry_after": wait}),
+            );
+            last_error = Some(format!(
+                "provision-session rate limited; retry in {}s",
+                wait
+            ));
+            break;
+        }
         // WordPress answers `"ok": 1` (a NUMBER) here, not `true`; `as_bool()`
         // alone silently rejected every valid provision response.
         let ok = truthy(resp.get("ok"));
@@ -2751,6 +2786,7 @@ async fn lease_guest_bot_with(
 
         match tg.boot(&target, Some(&token)).await {
             Ok(entry) => {
+                PROVISION_COOLDOWN_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
                 let real_id = if entry.identity.id.is_empty() {
                     target.clone()
                 } else {

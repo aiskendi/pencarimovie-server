@@ -14,6 +14,7 @@ aes = "0.8"
 anyhow = "1"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
+flate2 = "1"
 bcrypt = "0.17"
 bytes = "1"
 cbc = "0.1"

@@ -485,6 +485,10 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
     let p = ctx.path.clone();
     let m = method.clone();
 
+    if let Some(resp) = crate::jellyfin::handle(&state, &ctx, &m, &body_text).await {
+        return resp;
+    }
+
     /* ── legacy `/stremio` alias → 301 `/nuvio` (backend.php:14688) ───────── */
     // Only the BARE path: `/stremio/manifest.json` and every other addon route
     // stay aliased to their `/nuvio` equivalent below.
@@ -3004,7 +3008,7 @@ fn serve_static_from_disk(rel: &str, fallback: &str) -> Option<Response> {
     None
 }
 
-fn content_type_for(path: &std::path::Path) -> &'static str {
+pub(crate) fn content_type_for(path: &std::path::Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -3036,7 +3040,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 
 /* ── stream route ─────────────────────────────────────────────────────────── */
 
-async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
+pub(crate) async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
     // `/stream/*` response cache (300 s), the equivalent of the PHP's
     // `stream_cache_*.json`. Checked BEFORE any origin/upstream work, so a warm
     // list costs one hash lookup. `finish_streams()` fills it.
@@ -8245,7 +8249,7 @@ async fn file_catalog_metas(
     metas
 }
 
-async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
+pub(crate) async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
     let Some((item_type, cat_id, extra)) = split_addon(path, "/catalog/") else {
         return stremio_json(200, &serde_json::json!({"metas": []}), "no-store");
     };
@@ -8479,7 +8483,7 @@ async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
     stremio_json(200, &body, "no-store")
 }
 
-async fn handle_meta(ctx: &ReqCtx, path: &str) -> Response {
+pub(crate) async fn handle_meta(ctx: &ReqCtx, path: &str) -> Response {
     let Some((item_type, id, _)) = split_addon(path, "/meta/") else {
         // A malformed `/meta/…` path: the PHP's route regex does not match it
         // either, so it never reaches the meta builder.
@@ -10762,7 +10766,7 @@ fn manifest_identity(ctx: &ReqCtx, origin: &str) -> (&'static str, String) {
 /// `options` list and blew past Stremio's descriptor limit. The result is then
 /// fitted to [`upstream::MANIFEST_DESCRIPTOR_BUDGET`] by dropping trailing
 /// bridged catalogs — never the local `pm_*` ones.
-async fn manifest(ctx: &ReqCtx) -> Value {
+pub(crate) async fn manifest(ctx: &ReqCtx) -> Value {
     let base_url = rtrim(&ctx.base_url).to_string();
     let (mode, mut description) = manifest_identity(ctx, &base_url);
     if ctx.public_code.is_some() {

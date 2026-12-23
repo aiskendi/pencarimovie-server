@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var SECTIONS = ['overview', 'addon', 'bots', 'tunnel', 'catalogs', 'system'];
+  var SECTIONS = ['overview', 'addon', 'jellyfin', 'bots', 'tunnel', 'catalogs', 'system'];
 
   // The section is #addon, not #connect: the button that opens it is "AddOn" on
   // the Android app and this is the add-on setup screen, so the old name sent
@@ -32,6 +32,7 @@
   var LEGACY = {
     '#': 'overview',
     'addon': 'addon',
+    'jellyfin': 'jellyfin',
     'connect': 'addon',
     'configure': 'catalogs',
     'settings': 'bots',
@@ -100,6 +101,8 @@
       if (section === 'addon') {
         // app.js refreshed these inside openAddonModal(), which is gone.
         if (app && typeof app.refreshConnectState === 'function') app.refreshConnectState();
+      } else if (section === 'jellyfin') {
+        refreshJellyfin();
       } else if (section === 'bots') {
         // No version badge here on purpose: the sticky header already shows it,
         // and showSettingsGate()'s renderSettingsVersion() wrote the same value
@@ -250,6 +253,132 @@
       .catch(function () {
         return null;
       });
+  }
+
+  /* ── Jellyfin facade connection credentials ───────────────────────── */
+
+  function setJellyfinStatus(message, isError) {
+    var status = el('jellyfinStatus');
+    if (!status) return;
+    status.textContent = message || '';
+    status.style.color = isError ? 'var(--pm-status-danger)' : 'var(--pm-status-online)';
+  }
+
+  function fillJellyfin(data) {
+    if (!data) return;
+    var url = el('jellyfinServerUrl');
+    var user = el('jellyfinUsername');
+    var pass = el('jellyfinPassword');
+    if (url) url.value = data.serverUrl || '';
+    var alt = el('jellyfinServerUrlAlt');
+    if (alt) {
+      var others = (data.urls || []).filter(function (u) { return u && u.url && u.url !== data.serverUrl; });
+      alt.textContent = others.length
+        ? 'Also reachable at: ' + others.map(function (u) { return u.label + ' ' + u.url; }).join(' • ')
+        : '';
+    }
+    if (user) user.value = data.username || '';
+    if (pass) pass.value = data.password || '';
+    var meta = el('jellyfinRowsMeta');
+    if (meta) {
+      var count = typeof data.rows === 'number' ? data.rows : 0;
+      meta.textContent = count + ' manifest ' + (count === 1 ? 'row' : 'rows') +
+        ' available. Jellyfin ' + (data.jellyfinVersion || '12.4') + ' compatible.';
+    }
+    var list = el('jellyfinRowList');
+    if (list) {
+      list.innerHTML = '';
+      (data.catalogs || []).forEach(function (row) {
+        var chip = document.createElement('span');
+        chip.className = 'pm-pill';
+        chip.textContent = (row.name || row.catalog || '') +
+          (row.type ? ' · ' + row.type : '');
+        list.appendChild(chip);
+      });
+    }
+  }
+
+  function refreshJellyfin() {
+    return fetch('/api/jellyfin/credentials', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('Could not load Jellyfin credentials');
+        return r.json();
+      })
+      .then(function (data) {
+        fillJellyfin(data);
+        setJellyfinStatus('', false);
+        return data;
+      })
+      .catch(function (err) {
+        setJellyfinStatus((err && err.message) || 'Could not load Jellyfin credentials', true);
+        return null;
+      });
+  }
+
+  function copyFromInput(inputId, button) {
+    var input = el(inputId);
+    if (!input) return;
+    var text = input.value || '';
+    var done = function (ok) {
+      if (!button) return;
+      var original = button.textContent;
+      button.textContent = ok ? 'Copied' : 'Copy failed';
+      window.setTimeout(function () { button.textContent = original; }, 1400);
+    };
+    var fallback = function () {
+      try {
+        input.focus();
+        input.select();
+        done(document.execCommand('copy'));
+      } catch (e) {
+        done(false);
+      }
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function rotateJellyfinPassword() {
+    if (!window.confirm('Rotate the Jellyfin password? Every connected Jellyfin client will need to sign in again.')) return;
+    setJellyfinStatus('Rotating password...', false);
+    fetch('/api/jellyfin/credentials', { method: 'POST', credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('Could not rotate the password');
+        return r.json();
+      })
+      .then(function (data) {
+        fillJellyfin(data);
+        var pass = el('jellyfinPassword');
+        if (pass) pass.type = 'password';
+        var toggle = el('jellyfinTogglePass');
+        if (toggle) toggle.textContent = 'Show';
+        setJellyfinStatus('Password rotated. Sign in again from your Jellyfin client.', false);
+      })
+      .catch(function (err) {
+        setJellyfinStatus((err && err.message) || 'Could not rotate the password', true);
+      });
+  }
+
+  function bindJellyfin() {
+    var copyServer = el('jellyfinCopyServer');
+    if (copyServer) copyServer.addEventListener('click', function () { copyFromInput('jellyfinServerUrl', copyServer); });
+    var copyUser = el('jellyfinCopyUser');
+    if (copyUser) copyUser.addEventListener('click', function () { copyFromInput('jellyfinUsername', copyUser); });
+    var copyPass = el('jellyfinCopyPass');
+    if (copyPass) copyPass.addEventListener('click', function () { copyFromInput('jellyfinPassword', copyPass); });
+    var toggle = el('jellyfinTogglePass');
+    if (toggle) toggle.addEventListener('click', function () {
+      var pass = el('jellyfinPassword');
+      if (!pass) return;
+      var show = pass.type === 'password';
+      pass.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+    });
+    var rotate = el('jellyfinRotateBtn');
+    if (rotate) rotate.addEventListener('click', rotateJellyfinPassword);
   }
 
   function setOnline(up, label) {
@@ -871,6 +1000,7 @@
     }
 
     bindUpdateCard();
+    bindJellyfin();
     watchSessionChanges();
 
     // The ?token= flow finishes inside app.js after boot; it forwards the

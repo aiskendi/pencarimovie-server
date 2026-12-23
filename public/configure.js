@@ -442,6 +442,10 @@
     $("installUrl").value = url;
     $("installBtn").href = "stremio://" + window.location.host + path;
     $("configMeta").textContent = code.length + " chars, " + Object.keys(state.stream).length + " filter override(s)";
+    var jellyfinUser = $("jellyfinUser");
+    if (jellyfinUser) jellyfinUser.value = "pencarimovie." + code;
+    var jellyfinBtn = $("jellyfinInstallBtn");
+    if (jellyfinBtn) jellyfinBtn.href = window.location.origin + "/web/index.html";
     try { localStorage.setItem("pm.public.last", code); } catch (e) {}
   }
 
@@ -549,6 +553,27 @@
       resetConfig();
       setStatus("Reset to the server defaults.", false);
     });
+    var copyJellyfinUser = $("copyJellyfinUserBtn");
+    if (copyJellyfinUser) {
+      copyJellyfinUser.addEventListener("click", function () {
+        var input = $("jellyfinUser");
+        var text = input ? input.value : "";
+        var btn = this;
+        var done = function () {
+          var old = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = old; }, 1400);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, function () {
+            if (input) input.select();
+          });
+        } else if (input) {
+          input.select();
+          try { document.execCommand("copy"); done(); } catch (e) {}
+        }
+      });
+    }
   }
 
   function probeLocalServer() {

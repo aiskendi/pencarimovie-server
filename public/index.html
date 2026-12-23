@@ -243,6 +243,7 @@
           <div class="pm-container pm-nav__inner">
             <button type="button" class="pm-nav__item" data-section="overview">Overview</button>
             <button type="button" class="pm-nav__item" data-section="addon">Addon</button>
+            <button type="button" class="pm-nav__item" data-section="jellyfin">Jellyfin</button>
             <button type="button" class="pm-nav__item" data-section="bots">Bots</button>
             <button type="button" class="pm-nav__item" data-section="tunnel">Tunnel</button>
             <button type="button" class="pm-nav__item" data-section="catalogs">Catalogs</button>
@@ -857,6 +858,65 @@
             </button>
           </div>
         </div></div>
+            </div>
+          </section>
+
+          <!-- ─── Jellyfin ──────────────────────────────────────── -->
+          <section class="pm-panel hidden" id="tab-jellyfin" data-panel="jellyfin">
+            <h2 class="pm-h2">Jellyfin</h2>
+            <p class="pm-lede">
+              Connect your Jellyfin player to PencariMovie. The Movies, TV Shows
+              and Featured rows are built from this server's live
+              <code>/manifest.json</code> catalog list; playback uses the same
+              filtered stream list as the Stremio addon.
+            </p>
+
+            <div class="pm-card" id="jellyfinConnectCard">
+              <h3 class="pm-h3">Connect your player</h3>
+              <p class="pm-hint">
+                Add a Jellyfin server with this URL and sign in with the generated
+                username and password. Rotating or removing the password signs
+                every connected Jellyfin client out.
+              </p>
+              <div class="settings-gate__field">
+                <label class="settings-gate__label" for="jellyfinServerUrl">Server URL</label>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <input id="jellyfinServerUrl" type="text" class="settings-gate__input" readonly value="" style="flex:1 1 0%; min-width:0;" />
+                  <button type="button" id="jellyfinCopyServer" class="settings-gate__btn">Copy</button>
+                </div>
+                <div class="pm-hint" id="jellyfinServerUrlAlt" style="margin-top:4px;"></div>
+              </div>
+              <div class="settings-gate__field">
+                <label class="settings-gate__label" for="jellyfinUsername">Username</label>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <input id="jellyfinUsername" type="text" class="settings-gate__input" readonly value="" style="flex:1 1 0%; min-width:0;" />
+                  <button type="button" id="jellyfinCopyUser" class="settings-gate__btn">Copy</button>
+                </div>
+              </div>
+              <div class="settings-gate__field">
+                <label class="settings-gate__label" for="jellyfinPassword">Password</label>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <input id="jellyfinPassword" type="password" class="settings-gate__input" readonly value="" autocomplete="off" style="flex:1 1 0%; min-width:0;" />
+                  <button type="button" id="jellyfinTogglePass" class="settings-gate__btn">Show</button>
+                  <button type="button" id="jellyfinCopyPass" class="settings-gate__btn">Copy</button>
+                </div>
+              </div>
+              <p class="pm-hint" id="jellyfinRowsMeta"></p>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button type="button" id="jellyfinRotateBtn" class="settings-gate__btn">Rotate password</button>
+                <span class="pm-hint" id="jellyfinStatus" role="status" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <div class="pm-card" id="jellyfinLibraryCard">
+              <h3 class="pm-h3">Library rows</h3>
+              <p class="pm-hint">
+                Every eligible movie or series catalog in the manifest becomes a
+                Featured row. Catalogs with required filters (search or genre)
+                are skipped. Featured, Movies and TV Shows are all exposed as
+                normal Jellyfin views.
+              </p>
+              <div id="jellyfinRowList" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;"></div>
             </div>
           </section>
 
@@ -2312,6 +2372,6 @@
          (Android 5.1 = Chromium 39). No-ops on modern engines. -->
     <script src="assets/runtime/legacy-polyfills.js?v=20261009pm10"></script>
     <script defer src="app.js?v=20261127apiid4"></script>
-    <script defer src="dashboard.js?v=20261111multitoken2"></script>
+    <script defer src="dashboard.js?v=20261223jellyfin1"></script>
   </body>
 </html>

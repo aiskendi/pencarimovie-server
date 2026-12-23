@@ -36,6 +36,7 @@ mod music;
 mod music_addon;
 mod fileid;
 mod httpc;
+mod jellyfin;
 mod lanes;
 mod log;
 mod matcher;

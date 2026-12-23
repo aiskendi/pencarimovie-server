@@ -135,6 +135,30 @@
                 <button type="button" id="copyBtn" class="pm-btn">Copy link</button>
                 <button type="button" id="resetBtn" class="pm-btn">Reset</button>
               </div>
+              <div class="addon-catalog-section public-divider" style="margin-top: 16px;">
+                <div class="addon-catalog-section__label">
+                  <span>Jellyfin</span>
+                </div>
+                <label class="public-field">
+                  <span>Your Jellyfin username</span>
+                  <input
+                    id="jellyfinUser"
+                    class="pm-input"
+                    style="width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.8rem;"
+                    readonly
+                    spellcheck="false"
+                    aria-label="Your Jellyfin username"
+                  />
+                </label>
+                <div class="public-actions">
+                  <a id="jellyfinInstallBtn" class="pm-btn pm-btn--primary" href="/web/index.html" target="_blank" rel="noopener noreferrer">Open Jellyfin</a>
+                  <button type="button" id="copyJellyfinUserBtn" class="pm-btn">Copy username</button>
+                </div>
+                <p class="pm-hint">
+                  Sign in to Jellyfin with this username. It carries this page's catalog
+                  and filter choices; on a public server no password is needed.
+                </p>
+              </div>
               <p class="pm-hint">
                 Changing a setting creates a new link. Re-install it in Stremio or Nuvio;
                 the old link keeps working until you remove it.

@@ -978,6 +978,10 @@ fn user_object(c: &Creds) -> Value {
             "SyncPlayAccess": "None"
         }
     });
+    user["HasConfiguredPassword"] = json!(true);
+    user["HasConfiguredEasyPassword"] = json!(false);
+    user["EnableAutoLogin"] = json!(false);
+    user["ServerName"] = json!("PencariMovie");
     user["Configuration"] = json!({
         "AudioLanguagePreference": "",
         "PlayDefaultAudioTrack": true,

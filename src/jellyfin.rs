@@ -362,13 +362,30 @@ fn index_put_many(items: Vec<(String, Entry)>) {
     }
 }
 
+fn normalize_id(id: &str) -> String {
+    let s = id.trim().to_ascii_lowercase();
+    let b = s.as_bytes();
+    if b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && s.chars().filter(|c| *c != '-').all(|c| c.is_ascii_hexdigit())
+    {
+        s.chars().filter(|c| *c != '-').collect()
+    } else {
+        s
+    }
+}
+
 fn index_get(id: &str) -> Option<Entry> {
+    let id = normalize_id(id);
     let mut guard = match index_slot().lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
     let map = index_load(&mut guard);
-    map.get(id).cloned()
+    map.get(&id).cloned()
 }
 
 fn user_data(_uid: &str, id: &str) -> Value {
@@ -1393,6 +1410,7 @@ async fn collect_parent_items(
     include: &[String],
     search: &str,
 ) -> Vec<Value> {
+    let parent = normalize_id(parent);
     let movies_view = view_id("movies");
     let tv_view = view_id("tvshows");
     let feat_view = view_id("boxsets");
@@ -1409,7 +1427,7 @@ async fn collect_parent_items(
         out = feed_for_type(ctx, "series", uid).await;
     } else if parent == feat_view {
         out = boxset_cards(ctx, uid).await;
-    } else if let Some(entry) = index_get(parent) {
+    } else if let Some(entry) = index_get(&parent) {
         match entry.kind.as_str() {
             "series" => {
                 let tree = series_tree(ctx, &entry, uid).await;
@@ -1531,11 +1549,12 @@ fn save_media_owners() {
 }
 
 fn media_source_owner(ms_id: &str) -> Option<Entry> {
+    let ms_id = normalize_id(ms_id);
     let owner = media_slot()
         .lock()
         .ok()
-        .and_then(|m| m.get(ms_id).map(|e| e.owner_id.clone()))
-        .or_else(|| media_owners().lock().ok().and_then(|m| m.get(ms_id).cloned()))?;
+        .and_then(|m| m.get(&ms_id).map(|e| e.owner_id.clone()))
+        .or_else(|| media_owners().lock().ok().and_then(|m| m.get(&ms_id).cloned()))?;
     if owner.is_empty() {
         None
     } else {
@@ -2327,7 +2346,7 @@ fn requested_media_source(ctx: &ReqCtx, body: &str) -> String {
 
 async fn media_sources_response(state: &Arc<AppState>, ctx: &ReqCtx, item_id: &str, sess: &JfSession, body: &str) -> Response {
     let mut media_sources = build_media_sources(state, ctx, item_id, sess).await;
-    let selected = requested_media_source(ctx, body);
+    let selected = normalize_id(&requested_media_source(ctx, body));
     if !selected.is_empty() {
         if let Some(pos) = media_sources
             .iter()
@@ -2358,7 +2377,8 @@ async fn media_stream_response(
     // Standard Jellyfin clients build `/Videos/{itemId}/stream?MediaSourceId=...`;
     // PenguPlay-style clients may use `/Videos/{mediaSourceId}/stream`. Accept
     // both, preferring the explicit MediaSourceId query parameter.
-    let explicit = ctx.first_param(&["MediaSourceId", "mediaSourceId"]);
+    let explicit = normalize_id(&ctx.first_param(&["MediaSourceId", "mediaSourceId"]));
+    let ms_id = normalize_id(ms_id);
     let mut entry = media_slot()
         .lock()
         .ok()
@@ -2369,9 +2389,9 @@ async fn media_stream_response(
                 None
             }
         })
-        .or_else(|| media_slot().lock().ok().and_then(|m| m.get(ms_id).cloned()));
+                .or_else(|| media_slot().lock().ok().and_then(|m| m.get(ms_id.as_str()).cloned()));
     if entry.is_none() && !explicit.is_empty() && explicit != ms_id {
-        entry = media_slot().lock().ok().and_then(|m| m.get(ms_id).cloned());
+        entry = media_slot().lock().ok().and_then(|m| m.get(ms_id.as_str()).cloned());
     }
     let entry = match entry {
         Some(e) => e,
@@ -3115,6 +3135,16 @@ async fn handle_user_items(
         let start: usize = ctx.first_param(&["startIndex", "StartIndex"]).parse().unwrap_or(0);
         let limit: usize = ctx.first_param(&["limit", "Limit"]).parse().unwrap_or(0);
         let mut items = collect_parent_items(ctx, uid, &parent, recursive, &include, &search).await;
+        let ids = parse_csv(&ctx.first_param(&["ids", "Ids"]));
+        if !ids.is_empty() {
+            let want: HashSet<String> = ids.iter().map(|id| normalize_id(id)).collect();
+            items.retain(|card| {
+                card.get("Id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| want.contains(&normalize_id(id)))
+                    .unwrap_or(false)
+            });
+        }
         if !sort_by.is_empty() {
             sort_cards(&mut items, &sort_by, desc);
         }

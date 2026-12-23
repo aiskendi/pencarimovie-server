@@ -2639,12 +2639,44 @@ async fn handle_inner(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &
         return Some(json_response(200, &json!(false)));
     }
     if pl.starts_with("/shows/nextup") && m == "GET" {
-        if let Err(r) = require_session(ctx) {
-            return Some(r);
+        let sess = match require_session(ctx) {
+            Ok(s) => s,
+            Err(r) => return Some(r),
+        };
+        let series = ctx.first_param(&["seriesId", "SeriesId"]);
+        let limit: usize = ctx
+            .first_param(&["limit", "Limit"])
+            .parse()
+            .unwrap_or(10)
+            .min(50);
+        let mut items: Vec<Value> = Vec::new();
+        if !series.is_empty() {
+            if let Some(entry) = index_get(&series) {
+                let tree = series_tree(ctx, &entry, &sess.user_id).await;
+                if let Some((_, ep)) = tree.episodes.first() {
+                    items.push(ep.clone());
+                }
+            }
+        } else {
+            for card in feed_for_type(ctx, "series", &sess.user_id).await {
+                if items.len() >= limit {
+                    break;
+                }
+                if let Some(entry) = card
+                    .get("Id")
+                    .and_then(|v| v.as_str())
+                    .and_then(index_get)
+                {
+                    let tree = series_tree(ctx, &entry, &sess.user_id).await;
+                    if let Some((_, ep)) = tree.episodes.first() {
+                        items.push(ep.clone());
+                    }
+                }
+            }
         }
         return Some(json_response(
             200,
-            &json!({"Items": [], "TotalRecordCount": 0, "StartIndex": 0}),
+            &json!({"Items": items, "TotalRecordCount": items.len(), "StartIndex": 0}),
         ));
     }
     if pl == "/branding/splashscreen" {
@@ -3135,6 +3167,10 @@ async fn handle_user_items(
         let start: usize = ctx.first_param(&["startIndex", "StartIndex"]).parse().unwrap_or(0);
         let limit: usize = ctx.first_param(&["limit", "Limit"]).parse().unwrap_or(0);
         let mut items = collect_parent_items(ctx, uid, &parent, recursive, &include, &search).await;
+        let fields = ctx.first_param(&["fields", "Fields"]);
+        let wants_media_sources = fields
+            .split(',')
+            .any(|f| f.trim().eq_ignore_ascii_case("MediaSources"));
         let ids = parse_csv(&ctx.first_param(&["ids", "Ids"]));
         if !ids.is_empty() {
             let want: HashSet<String> = ids.iter().map(|id| normalize_id(id)).collect();
@@ -3144,6 +3180,47 @@ async fn handle_user_items(
                     .map(|id| want.contains(&normalize_id(id)))
                     .unwrap_or(false)
             });
+            if let Ok(sess) = require_session(ctx) {
+                for id in &ids {
+                    let key = normalize_id(id);
+                    if items.iter().any(|card| {
+                        card.get("Id")
+                            .and_then(|v| v.as_str())
+                            .map(|cid| normalize_id(cid) == key)
+                            .unwrap_or(false)
+                    }) {
+                        continue;
+                    }
+                    if let Some(entry) = index_get(&key) {
+                        items.push(if wants_media_sources {
+                            detail_card(state, ctx, &entry, &sess).await
+                        } else {
+                            entry_card(&entry, uid)
+                        });
+                    }
+                }
+            }
+        }
+        if wants_media_sources && !items.is_empty() {
+            if let Ok(sess) = require_session(ctx) {
+                let mut detailed = Vec::with_capacity(items.len());
+                for card in items {
+                    if card.get("MediaSources").is_some() {
+                        detailed.push(card);
+                        continue;
+                    }
+                    let entry = card
+                        .get("Id")
+                        .and_then(|v| v.as_str())
+                        .and_then(index_get);
+                    if let Some(entry) = entry {
+                        detailed.push(detail_card(state, ctx, &entry, &sess).await);
+                    } else {
+                        detailed.push(card);
+                    }
+                }
+                items = detailed;
+            }
         }
         if !sort_by.is_empty() {
             sort_cards(&mut items, &sort_by, desc);

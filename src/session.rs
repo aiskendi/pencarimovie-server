@@ -1815,7 +1815,11 @@ pub fn find_orphan_session_bot_id() -> String {
     if let Ok(entries) = fs::read_dir(&dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if crate::telegram::has_session_file(&name) {
+            if crate::telegram::has_session_file(&name)
+                && crate::lanes::registry()
+                    .and_then(|r| r.lane_for_bot(&name))
+                    .is_none()
+            {
                 return name;
             }
         }

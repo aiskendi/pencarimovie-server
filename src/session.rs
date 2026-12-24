@@ -2264,6 +2264,9 @@ pub async fn provision_lane(
                 );
                 if let Some(reg) = crate::lanes::registry() {
                     reg.register_bot(&id, lane);
+                    if std::sync::Arc::ptr_eq(lane, &reg.default_lane()) {
+                        save_session_meta(&id, &entry.identity.username, &entry.identity.first_name);
+                    }
                 }
                 return Ok(ProvisionResult {
                     bot_id: id,
@@ -2284,8 +2287,12 @@ pub async fn provision_lane(
         return Err("the origin leased a bot with no id".to_string());
     }
     // Two lanes sharing a bot is two clients on ONE session file and one
-    // api_id — the exact shape lanes must not have.
-    if id == get_bot_id() {
+    // api_id — the exact shape lanes must not have. The first lane is still a
+    // normal provisioned lane and may legitimately take over the active bot.
+    let is_default = crate::lanes::registry()
+        .map(|r| std::sync::Arc::ptr_eq(lane, &r.default_lane()))
+        .unwrap_or(false);
+    if !is_default && id == get_bot_id() {
         return Err(format!(
             "the origin leased the default lane's bot ({}) to a second api_id",
             id
@@ -2300,6 +2307,9 @@ pub async fn provision_lane(
     );
     if let Some(reg) = crate::lanes::registry() {
         reg.register_bot(&id, lane);
+        if is_default {
+            save_session_meta(&id, &res.bot_username, &res.bot_name);
+        }
     }
     log(
         "lane bot ready",
@@ -2383,7 +2393,6 @@ pub async fn reprovision_missing_lanes() {
     let Some(reg) = crate::lanes::registry() else {
         return;
     };
-    let default = reg.default_lane();
     for lane in reg.lanes() {
         if !matches!(lane.state(), "no_session" | "no_bot") {
             continue;
@@ -2391,30 +2400,10 @@ pub async fn reprovision_missing_lanes() {
         if lane_heal_wait(lane.api_id).is_err() {
             continue;
         }
-        let is_default = std::sync::Arc::ptr_eq(&lane, &default);
         tokio::spawn(async move {
-            let result = if is_default {
-                auto_provision_guest(&lane.pool)
-                    .await
-                    .map_err(|e| e.error.unwrap_or_else(|| "auto provision failed".to_string()))
-            } else {
-                provision_lane(&lane).await
-            };
+            let result = provision_lane(&lane).await;
             match result {
                 Ok(res) => {
-                    if is_default && !res.bot_id.trim().is_empty() {
-                        let id = res.bot_id.trim().to_string();
-                        lane.set_bot_id(&id);
-                        crate::lanes::set_lane_bot_identity(
-                            lane.api_id,
-                            &id,
-                            &res.bot_username,
-                            &res.bot_name,
-                        );
-                        if let Some(reg) = crate::lanes::registry() {
-                            reg.register_bot(&id, &lane);
-                        }
-                    }
                     log(
                         "lane watchdog provisioned a bot",
                         &serde_json::json!({
@@ -2480,7 +2469,6 @@ pub fn heal_lane_after_dead_bot(bot_id: &str, reason: &str) -> bool {
         );
         return true;
     }
-    let is_default = std::sync::Arc::ptr_eq(&lane, &reg.default_lane());
     // Stop routing parts to it NOW, not when the lease lands: an empty lane is
     // already excluded by `has_bot()`. `cool_for(0)` is how the dashboard gets the
     // reason without also keeping the lane idle after it is healed.
@@ -2499,7 +2487,7 @@ pub fn heal_lane_after_dead_bot(bot_id: &str, reason: &str) -> bool {
             "api_id": lane.api_id,
             "bot_id": id,
             "reason": reason,
-            "via": if is_default { "auto_provision_guest" } else { "provision_lane" },
+            "via": "provision_lane",
         }),
     );
     handle.spawn(async move {
@@ -2510,18 +2498,7 @@ pub fn heal_lane_after_dead_bot(bot_id: &str, reason: &str) -> bool {
         // treating the corpse as usable.
         lane.pool.evict(&id).await;
         clear_session_directory(&crate::telegram::session_dir(&id));
-        // A LANE leases its own bot. The INSTALL's own lane must go through
-        // `auto_provision_guest()`, which prefers the operator's pool and refuses
-        // to lease a guest bot beside one that can still serve — a lane lease
-        // deliberately skips that guard, so using it here would add a guest bot
-        // next to a healthy pool.
-        let result = if is_default {
-            auto_provision_guest(&lane.pool)
-                .await
-                .map_err(|e| e.error.unwrap_or_else(|| "auto provision failed".to_string()))
-        } else {
-            provision_lane(&lane).await
-        };
+        let result = provision_lane(&lane).await;
         match result {
             Ok(res) => {
                 // `provision_lane()` binds the lane itself; `auto_provision_guest()`

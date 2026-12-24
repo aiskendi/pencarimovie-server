@@ -2011,45 +2011,27 @@ async fn main() -> anyhow::Result<()> {
         let pool_state = state.clone();
         let lanes_total = lane_count;
         tokio::spawn(async move {
-            let have = session::ensure_guest_bot(&pool_state.telegram).await;
-            log::stderr_log(
-                "guest bot ready",
-                Some(&serde_json::json!({ "bots": have })),
-            );
-            // The default lane follows the ACTIVE bot, which a fresh provision
-            // may have just replaced: a lane pinned to the old id would boot a
-            // dead session on every part.
-            if let Some(reg) = lanes::registry() {
-                let active = session::get_bot_id();
-                if !active.is_empty() {
-                    let lane = reg.default_lane();
-                    lane.set_bot_id(&active);
-                    reg.register_bot(&active, &lane);
-                    // Persist it as the lane's bot too: `api_ids.json` is what
-                    // decides the bot belongs to the api_id pool, and without this
-                    // the same bot kept appearing in BOTH lists.
-                    let meta = session::load_session_meta();
-                    lanes::set_lane_bot_identity(
-                        lane.api_id,
-                        &active,
-                        meta.get("bot_username").and_then(|v| v.as_str()).unwrap_or(""),
-                        meta.get("bot_name").and_then(|v| v.as_str()).unwrap_or(""),
-                    );
-                }
-            }
-            // Extra lanes, AFTER the default one: a lane lease is an origin
-            // round-trip plus a Telegram login, and the two are independent, so
-            // they run in parallel with each other but not with the install's
-            // own bot (which the origin has just counted).
             let Some(reg) = lanes::registry() else {
                 return;
             };
             let all = reg.lanes();
             if all.len() < 2 {
+                // Single-api_id installs keep the original guest-bot path.
+                let have = session::ensure_guest_bot(&pool_state.telegram).await;
+                log::stderr_log(
+                    "guest bot ready",
+                    Some(&serde_json::json!({ "bots": have })),
+                );
+                let active = session::get_bot_id();
+                if !active.is_empty() {
+                    let lane = reg.default_lane();
+                    lane.set_bot_id(&active);
+                    reg.register_bot(&active, &lane);
+                }
                 return;
             }
             let mut handles = Vec::new();
-            for lane in all.into_iter().skip(1) {
+            for lane in all {
                 handles.push(tokio::spawn(async move {
                     for attempt in 1..=4 {
                         match session::provision_lane(&lane).await {

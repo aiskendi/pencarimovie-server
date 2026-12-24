@@ -2550,7 +2550,10 @@ fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
     } else {
         crate::routes::content_type_for(std::path::Path::new(&rel))
     };
-    let cache = if is_index || rel.ends_with(".webmanifest") {
+    let cache = if is_index
+        || rel.ends_with(".webmanifest")
+        || rel == "jellyfin-desktop-bridge.js"
+    {
         "no-cache"
     } else {
         "public, max-age=3600"

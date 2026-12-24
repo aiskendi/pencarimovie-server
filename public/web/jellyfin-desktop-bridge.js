@@ -2,6 +2,8 @@
   'use strict';
   var TAG = '[jellyfin-desktop-bridge]';
   var STYLE_ID = 'pm-jf-native-video-style';
+  var controls = null;
+  var hostInputBound = false;
   if (typeof Document === 'undefined' || !Document.prototype) return;
   var nativeCreate = Document.prototype.createElement;
   if (nativeCreate.__pmJfDesktopBridge) return;
@@ -48,12 +50,30 @@
           'html.pm-jf-native-video, html.pm-jf-native-video body, ' +
           'html.pm-jf-native-video #app, html.pm-jf-native-video #app * ' +
           '{ background: transparent !important; background-image: none !important; } ' +
-          'html.pm-jf-native-video #app { opacity: 0 !important; }';
+          'html.pm-jf-native-video #app { opacity: 0 !important; } ' +
+          'html.pm-jf-native-video #status { display: none !important; }';
         (document.head || root).appendChild(style);
       }
       root.classList.add('pm-jf-native-video');
+      var app = document.getElementById('app');
+      if (app) {
+        app.style.setProperty('opacity', '0', 'important');
+        app.style.setProperty('pointer-events', 'none', 'important');
+      }
+      var status = document.getElementById('status');
+      if (status) status.style.setProperty('display', 'none', 'important');
+      console.info(TAG, 'native layer', app && getComputedStyle(app).opacity,
+        status && getComputedStyle(status).display,
+        document.querySelectorAll('.spinner').length);
     } else {
       root.classList.remove('pm-jf-native-video');
+      var appOff = document.getElementById('app');
+      if (appOff) {
+        appOff.style.removeProperty('opacity');
+        appOff.style.removeProperty('pointer-events');
+      }
+      var statusOff = document.getElementById('status');
+      if (statusOff) statusOff.style.removeProperty('display');
     }
   }
 
@@ -159,12 +179,14 @@
       paused = false;
       ended = false;
       ready = 3;
+      showNativeVideo(true);
       fire(video, 'playing');
       fire(video, 'canplay');
       try { api.setVideoRectangle(0, 0, 0, 0); } catch (e) {}
     });
     connect(api, 'paused', function () {
       paused = true;
+      showNativeVideo(false);
       fire(video, 'pause');
     });
     connect(api, 'positionUpdate', function (time) {
@@ -235,6 +257,7 @@
 
     video.play = function () {
       paused = false;
+      showNativeVideo(true);
       try { api.play(); } catch (e) {}
       fire(video, 'play');
       return Promise.resolve();
@@ -256,6 +279,51 @@
       else removeAttr(name);
     };
     video.canPlayType = function () { return ''; };
+    controls = {
+      isPaused: function () { return paused; },
+      play: function () { video.play(); },
+      pause: function () { video.pause(); },
+      seekBy: function (deltaMs) {
+        var next = Math.max(0, cur + deltaMs / 1000);
+        if (isFinite(dur) && dur > 0) next = Math.min(next, dur);
+        cur = next;
+        try { api.seekTo(Math.round(next * 1000)); } catch (e) {}
+        fire(video, 'timeupdate');
+      },
+      volumeBy: function (delta) { setVolume(vol + delta); }
+    };
+    if (!hostInputBound && window.api.input && window.api.input.hostInput) {
+      hostInputBound = true;
+      try {
+        window.api.input.hostInput.connect(function (actions) {
+          if (!controls) return;
+          for (var i = 0; i < actions.length; i++) {
+            var action = actions[i];
+            if (action === 'play_pause') {
+              if (controls.isPaused()) controls.play(); else controls.pause();
+            } else if (action === 'play') {
+              controls.play();
+            } else if (action === 'pause' || action === 'stop' || action === 'back') {
+              controls.pause();
+            } else if (action === 'seek_forward') {
+              controls.seekBy(15000);
+            } else if (action === 'seek_backward') {
+              controls.seekBy(-15000);
+            } else if (action === 'step_forward') {
+              controls.seekBy(30000);
+            } else if (action === 'step_backward') {
+              controls.seekBy(-30000);
+            } else if (action === 'increase_volume') {
+              controls.volumeBy(0.05);
+            } else if (action === 'decrease_volume') {
+              controls.volumeBy(-0.05);
+            }
+          }
+        });
+      } catch (e) {
+        console.warn(TAG, 'cannot connect host input', e);
+      }
+    }
     video.__pmJfDesktopBridge = true;
     console.info(TAG, 'mpv bridge attached');
   }

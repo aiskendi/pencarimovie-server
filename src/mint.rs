@@ -620,6 +620,83 @@ fn rebuilt_id(current_id: &str, doc: &tl::types::Document) -> Option<String> {
     Some(id)
 }
 
+/// What one message read produced: the byte target plus the facts the caller
+/// needs to validate it and to remember the message for a later read-first retry.
+pub struct ReadMessageTarget {
+    pub target: crate::telegram::DocTarget,
+    pub file_id: Option<String>,
+    pub doc_id: i64,
+    pub doc_size: u64,
+}
+
+/// The message read must carry the document the resolve answer named. The file
+/// id is what ties a message to a short code; size is a second cheap check when
+/// the caller knows it.
+fn message_document_matches(
+    current_id: Option<&str>,
+    expected_size: u64,
+    doc_id: i64,
+    doc_size: u64,
+) -> Result<(), &'static str> {
+    if let Some(id) = current_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let held = fileid::decode_file_id(id).map_err(|_| "bad_current_file_id")?;
+        if held.id != doc_id {
+            return Err("document_mismatch");
+        }
+    }
+    if expected_size > 0 && doc_size != expected_size {
+        return Err("size_mismatch");
+    }
+    Ok(())
+}
+
+/// Read one message through this bot's own session and build the byte target from
+/// the document it carries. When `current_id` is present, only a document with the
+/// same decoded document id is accepted and the id is rebuilt with the message's
+/// fresh `file_reference`; `expected_size` is checked when non-zero.
+pub async fn read_message_target(
+    bot_id: &str,
+    msg_id: i32,
+    current_id: Option<&str>,
+    expected_size: u64,
+) -> Result<ReadMessageTarget, String> {
+    if bot_id.trim().is_empty() || msg_id <= 0 {
+        return Err("bot_id and message_id are required".to_string());
+    }
+    let doc = doc_from_message(bot_id, msg_id)
+        .await
+        .ok_or_else(|| format!("message {msg_id} was not returned with a document"))?;
+    let doc_id = doc.id;
+    let doc_size = doc.size.max(0) as u64;
+    message_document_matches(current_id, expected_size, doc_id, doc_size)
+        .map_err(|why| format!("message {msg_id} did not match the resolved file: {why}"))?;
+    let file_id = match current_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Some(
+            rebuilt_id(id, &doc)
+                .ok_or_else(|| format!("message {msg_id} could not rebuild the file id"))?,
+        ),
+        None => None,
+    };
+    let target = crate::telegram::DocTarget {
+        dc_id: doc.dc_id,
+        size: doc_size,
+        location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+            tl::types::InputDocumentFileLocation {
+                id: doc.id,
+                access_hash: doc.access_hash,
+                file_reference: doc.file_reference.clone(),
+                thumb_size: String::new(),
+            },
+        ),
+    };
+    Ok(ReadMessageTarget {
+        target,
+        file_id,
+        doc_id,
+        doc_size,
+    })
+}
+
 /// Rebuild an id from a message the ORIGIN named, when this client has no anchor.
 ///
 /// `fresh=1` answers `{use_message_id:1, src_message_id, …}` — 6 ms instead of a
@@ -1108,13 +1185,6 @@ pub(crate) fn remember(short_code: &str, bot_id: &str, file_id: &str) {
         mint_key(short_code, bot_id),
         (file_id.to_string(), now_ms()),
     );
-    drop(g);
-    // UPSERT the durable id. A `sendMedia` reply is the only id that works from
-    // OUR session, and until now it was persisted nowhere: the resolve row kept
-    // the origin's seed, so a restart re-sent the document for a pair this
-    // process had already minted. (The origin is upserted separately by
-    // [`report`]; this is the local side of the same fact.)
-    crate::resolve::upsert_minted_id(short_code, bot_id, file_id);
 }
 
 /* Ã¢â€â‚¬Ã¢â€â‚¬ the local re-send (CHANGE 1) Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
@@ -1176,7 +1246,6 @@ pub async fn resend(
                 minted.peer_kind,
                 minted.doc_id,
             );
-            report(short_code, bot_id, &minted.file_id);
             log(
                 "refreshed the file reference locally - no origin re-mint",
                 &serde_json::json!({
@@ -1217,50 +1286,6 @@ pub async fn resend(
             None
         }
     }
-}
-
-/// Report a minted id to the origin so the next caller for this `(file, bot)` finds
-/// it in step 3 instead of paying another relay send. Fire-and-forget: spawned,
-/// logs at most one line, and can never fail a mint or a play.
-///
-/// The origin's own `fresh=1` mint reaches it too, so the next resolve for that
-/// pair is a step-3 hit rather than a second relay send.
-pub(crate) fn report(short_code: &str, bot_id: &str, file_id: &str) {
-    let sc = short_code.to_string();
-    let bid = bot_id.to_string();
-    let fid = file_id.to_string();
-    tokio::spawn(async move {
-        let url = format!(
-            "{}/file-id",
-            crate::config::wp_api_base().trim_end_matches('/')
-        );
-        let body = serde_json::json!({"short_code": sc, "bot_id": bid, "file_id": fid}).to_string();
-        let mut req = crate::httpc::client()
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(8))
-            .header("Content-Type", "application/json")
-            .body(body);
-        for (k, v) in crate::credentials::ticket_headers()
-            .into_iter()
-            .chain(crate::httpc::pm_auth_headers("POST", &url))
-        {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        match req.send().await {
-            Ok(r) if r.status().is_success() => log(
-                "reported the minted file id to the origin",
-                &serde_json::json!({"short_code": sc}),
-            ),
-            Ok(r) => log(
-                "origin refused the minted file id",
-                &serde_json::json!({"short_code": sc, "status": r.status().as_u16()}),
-            ),
-            Err(e) => log(
-                "reporting the minted file id failed",
-                &serde_json::json!({"short_code": sc, "error": e.to_string()}),
-            ),
-        }
-    });
 }
 
 /// Test-only: seed the mint cache as if this process had just minted `file_id`.
@@ -1325,7 +1350,6 @@ pub async fn ensure(short_code: &str, bot_id: &str, resolved: &Value) -> Option<
     match tokio::time::timeout(MINT_TIMEOUT, mint(bot_id, &source)).await {
         Ok(Ok(minted)) => {
             remember(short_code, bot_id, &minted.file_id);
-            report(short_code, bot_id, &minted.file_id);
             log(
                 "minted a fresh file id",
                 &serde_json::json!({
@@ -1350,7 +1374,6 @@ pub async fn ensure(short_code: &str, bot_id: &str, resolved: &Value) -> Option<
                     match tokio::time::timeout(MINT_TIMEOUT, mint(bot_id, &fresh)).await {
                         Ok(Ok(minted)) => {
                             remember(short_code, bot_id, &minted.file_id);
-                            report(short_code, bot_id, &minted.file_id);
                             log(
                                 "minted a fresh file id",
                                 &serde_json::json!({
@@ -1562,5 +1585,39 @@ mod tests {
         // Everything else keeps the destination walk intact.
         assert_eq!(peer_flood_seconds("resolve_peer @SomeBot: PEER_ID_INVALID"), None);
         assert_eq!(peer_flood_seconds("resolve_peer @SomeBot: request error: rpc error 400: CHANNEL_PRIVATE"), None);
+    }
+
+    fn encoded_document_id(doc_id: i64) -> String {
+        fileid::encode_file_id(&fileid::DecodedFileId {
+            id: doc_id,
+            access_hash: 7,
+            file_reference: Some(vec![1, 2, 3, 4]),
+            dc_id: 2,
+            file_type: 5,
+            type_name: "document".to_string(),
+            version: 4,
+            sub_version: 1,
+            web_url: None,
+            size: 0,
+            raw: String::new(),
+        })
+    }
+
+    #[test]
+    fn a_read_message_must_match_the_resolved_document_and_size() {
+        let id = encoded_document_id(9001);
+        assert_eq!(message_document_matches(Some(&id), 1234, 9001, 1234), Ok(()));
+        assert_eq!(
+            message_document_matches(Some(&id), 1234, 9002, 1234),
+            Err("document_mismatch")
+        );
+        assert_eq!(
+            message_document_matches(Some(&id), 1234, 9001, 1235),
+            Err("size_mismatch")
+        );
+        assert_eq!(
+            message_document_matches(Some("not-a-file-id"), 1234, 9001, 1234),
+            Err("bad_current_file_id")
+        );
     }
 }

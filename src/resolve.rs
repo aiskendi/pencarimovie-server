@@ -285,42 +285,6 @@ pub fn invalidate_resolve_cache(short_code: &str, bot_id: &str) {
     cache::invalidate("resolve_fresh", &key);
 }
 
-/// Upsert the id a local `sendMedia` produced into the PERSISTED resolve row.
-///
-/// [`save_resolve_cache`] stores the origin's answer, and for a lane that answer
-/// is the origin's SEED: bound to the origin's session, dead on our first part.
-/// The durable id this bot gets back from `sendMedia` used to live only in
-/// `mint`'s in-process map, so every restart (a Heroku dyno cycle, an app update)
-/// threw it away and the bot paid another relay send for a pair it had already
-/// minted. This writes it where a later Play Ã¢â‚¬â€ and a later PROCESS Ã¢â‚¬â€ reads it.
-///
-/// Only an EXISTING row is updated: an id with no size/title is exactly what
-/// [`resolve_shortcode_cached`] refuses to serve, so creating one here would be
-/// worse than a miss. Returns whether a row was updated.
-pub fn upsert_minted_id(short_code: &str, bot_id: &str, file_id: &str) -> bool {
-    if short_code.trim().is_empty() || bot_id.trim().is_empty() || file_id.trim().is_empty() {
-        return false;
-    }
-    let key = cache_key(short_code, bot_id);
-    let Some(cached_row) = cache::get("resolve", &key) else {
-        return false;
-    };
-    let mut row = (*cached_row).clone();
-    let at = now();
-    if let Some(obj) = row.as_object_mut() {
-        obj.insert("file_id".into(), serde_json::json!(file_id));
-        obj.insert("file_id_mt".into(), serde_json::json!(file_id));
-        obj.insert("minted_at".into(), serde_json::json!(at));
-        obj.insert("resolved_at".into(), serde_json::json!(at));
-    }
-    cache::put("resolve", &key, &row, RESOLVE_TTL, 0);
-    // The 10 s refresh memo holds the reference this mint just replaced; keeping
-    // it would make the next refresh hand the old one back.
-    cache::invalidate("resolve_fresh", &key);
-    cache::invalidate("resolve_miss", &key);
-    true
-}
-
 /// `fd_resolve_shortcode_fresh()`: one refresh per burst, memoised 10 s so the
 /// player's other in-flight Range requests reuse it instead of re-resolving.
 pub async fn resolve_shortcode_fresh(short_code: &str, bot_id: &str) -> Value {
@@ -482,7 +446,7 @@ fn dead_verdict(v: &Value, status: u16) -> bool {
 /// The pool is the operator's: this only deletes the row (and its session), never
 /// leases a replacement Ã¢â‚¬â€ see `session::lease_guest_bot`. Annotations are added
 /// to `res` so the download path can answer `410 BOT_DEAD` with the same sentence.
-fn retire_if_dead(bot: &str, res: &mut Value, status: u16) -> bool {
+pub(crate) fn retire_if_dead(bot: &str, res: &mut Value, status: u16) -> bool {
     if !dead_verdict(res, status) {
         return false;
     }
@@ -516,6 +480,23 @@ fn retire_if_dead(bot: &str, res: &mut Value, status: u16) -> bool {
 /// `fd_resolve_shortcode()`: WordPress `/resolve-file` with the retry ladder.
 pub async fn resolve_shortcode(short_code: &str, bot_id: &str, bypass_cache: bool) -> Value {
     resolve_shortcode_from(short_code, bot_id, bypass_cache, None).await
+}
+
+/// One raw `/resolve-file` request for the message-first download path.
+///
+/// No cache, no local mint, no send fallback: the caller gets exactly the origin's
+/// answer for `(short_code, bot_id)`, optionally forcing `fresh=1`, and decides
+/// whether to read the message anchor it carries.
+pub async fn resolve_file_once(short_code: &str, bot_id: &str, fresh: bool) -> (Value, u16) {
+    let url = format!("{}/resolve-file", wp_api_base());
+    let mut params = vec![
+        ("short_code".to_string(), short_code.to_string()),
+        ("bot_id".to_string(), bot_id.to_string()),
+    ];
+    if fresh {
+        params.push(("fresh".to_string(), "1".to_string()));
+    }
+    http_json_h_status_body(&url, &params, "GET", 14, &[]).await
 }
 
 /// [`resolve_shortcode()`] that carries the id the caller already holds.
@@ -956,7 +937,6 @@ async fn origin_fresh(short_code: &str, bot_id: &str, held: Option<&str>) -> Opt
             if let Some(id) =
                 crate::mint::renew_from_message(bot_id, short_code, msg_id, peer_id, held).await
             {
-                crate::mint::report(short_code, bot_id, &id);
                 log(
                     "fresh=1 named a message - renewed it by reading, no send",
                     &serde_json::json!({
@@ -971,8 +951,6 @@ async fn origin_fresh(short_code: &str, bot_id: &str, held: Option<&str>) -> Opt
     }
     match fresh_body(res, held) {
         Ok(body) => {
-            let id = jstr(&body, "file_id_mt");
-            crate::mint::report(short_code, bot_id, &id);
             // Self-guards on "a size AND a name", so a fresh-mint body that carries
             // only the id is returned without being cached as a resolve.
             save_resolve_cache(short_code, bot_id, &body);

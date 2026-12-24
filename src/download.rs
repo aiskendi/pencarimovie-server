@@ -35,9 +35,7 @@ use crate::auth::{ReqCtx, is_authenticated};
 use crate::log::log;
 use crate::respond::json_response;
 use crate::resolve::{
-    invalidate_resolve_cache, resolve_shortcode, resolve_shortcode_cached,
-    resolve_shortcode_concurrent, resolve_shortcode_fresh_from, resolve_shortcode_forced,
-    save_resolve_cache,
+    invalidate_resolve_cache, resolve_shortcode_cached, save_resolve_cache,
 };
 use crate::session::{
     auto_provision_guest, get_bot_id, has_local_session, is_guest_provision_in_progress,
@@ -202,16 +200,6 @@ fn preflight_hard_cap_secs() -> u64 {
     PREFLIGHT_HARD_CAP_SECS_DESKTOP
 }
 
-/// How long the first byte WAITS for a retryable origin condition instead of
-/// answering the player with a hard 503.
-///
-/// A player does not retry: Stremio/Nuvio get one status and show "stream error".
-/// The origin gate and a busy relay are transient by construction ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â one slow
-/// resolve armed a 45 s gate, and the next Play for an unrelated code answered
-/// `503 ORIGIN_BUSY` in 46 ms and broke the title. So the download path clears the
-/// gate for a probe and waits out `retry_after` inside this budget, which still
-/// fits under the 25 s pre-flight ceiling (and the PaaS router's 30 s).
-const PREFLIGHT_PATIENT_SECS: u64 = 15;   // 2026-11-30: 8 -> 15, so the wait covers a 12-15 s relay instead of failing the player at the cap.
 
 /// `file_id_mt` (preferred) or `file_id` from a resolve result, or `""`.
 fn id_of(v: &Value) -> String {
@@ -223,19 +211,375 @@ fn id_of(v: &Value) -> String {
     }
 }
 
-/// The id a split-part window is already using, read from the resolve cache.
-///
-/// A split window holds a `DocTarget`, not a `file_id` string, so this is where the
-/// "id the caller already holds" comes from when the reference-expired ladder
-/// refreshes it (CHANGE 1: the local re-send gets this id as its LAST rung ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
-/// origin's `fresh=1` mint and its forced re-mint are issued only when no local rung
-/// produced one). Empty when the cache has no usable row ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the local send is then
-/// simply not attempted.
-fn held_id(short_code: &str, bot_id: &str) -> String {
-    resolve_shortcode_cached(short_code, bot_id)
-        .map(|v| id_of(&v))
-        .unwrap_or_default()
+/// The message-first result for one short_code/bot. The target comes from reading
+/// the message anchor; the message id and peer are kept so a later expired
+/// reference can first be refreshed by reading that same message.
+#[derive(Clone)]
+struct MessageDownloadTarget {
+    target: DocTarget,
+    file_id: String,
+    message_id: i64,
+    peer_id: i64,
+    row: Value,
 }
+
+/// The message the origin named, with its peer and bot context. `src_message_id`
+/// is preferred; `message_id` is accepted only with a matching peer and bot, so
+/// a generic id from another context cannot slip in.
+fn message_anchor(v: &Value, bot_id: &str) -> Result<(i64, i64), &'static str> {
+    let text = |key: &str| match v.get(key) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    // Only the row's owner must be the bot this request is for.
+    let owner = text("bot_id");
+    if !owner.is_empty() && owner != bot_id {
+        return Err("bot_mismatch");
+    }
+    let src_msg = jnum(v, "src_message_id") as i64;
+    let src_peer = jnum(v, "src_peer_id") as i64;
+    let alt_msg = jnum(v, "message_id") as i64;
+    let alt_peer = jnum(v, "peer_id") as i64;
+    if src_msg > 0 && alt_msg > 0 && src_msg != alt_msg {
+        return Err("conflicting_message_id");
+    }
+    if src_peer > 0 && alt_peer > 0 && src_peer != alt_peer {
+        return Err("conflicting_peer_id");
+    }
+    let msg = if src_msg > 0 { src_msg } else { alt_msg };
+    let peer = if src_peer > 0 { src_peer } else { alt_peer };
+    if msg <= 0 || msg > i32::MAX as i64 {
+        return Err("no_message_id");
+    }
+    if peer <= 0 {
+        return Err("no_peer_id");
+    }
+    Ok((msg, peer))
+}
+
+/// A fresh resolve answer may omit catalog metadata (`use_message_id` carries
+/// only a message anchor). Keep the earlier row's non-id metadata in that case,
+/// but never copy an old id: the target must be rebuilt from the fresh message.
+fn merge_fresh_resolve_metadata(base: &Value, fresh: &Value) -> Value {
+    const NOT_METADATA: &[&str] = &[
+        "file_id",
+        "file_id_mt",
+        "file_id_tmp",
+        "src_message_id",
+        "src_peer_id",
+        "src_updated_at",
+        "message_id",
+        "peer_id",
+        "use_message_id",
+        "ok",
+        "success",
+        "error",
+        "message",
+        "retry_after",
+        "bot_dead",
+        "refreshed",
+        "minted",
+        "resolved_at",
+        "verified_at",
+        "minted_at",
+    ];
+    let mut out = fresh.clone();
+    let (Some(dst), Some(src)) = (out.as_object_mut(), base.as_object()) else {
+        return out;
+    };
+    for (key, value) in src {
+        if NOT_METADATA.contains(&key.as_str()) {
+            continue;
+        }
+        let missing = match dst.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            Some(Value::Number(n)) => n.as_f64().map(|v| v == 0.0).unwrap_or(false),
+            _ => false,
+        };
+        if missing {
+            dst.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// Read one message through this bot's own session and turn its document into a
+/// byte target. `current_id` ties the document to the short_code: when present,
+/// the decoded document id must match and the id is rebuilt around the message's
+/// fresh reference. The read is bounded so a wedged socket cannot hold a request.
+async fn read_download_target(
+    short_code: &str,
+    bot_id: &str,
+    message_id: i64,
+    peer_id: i64,
+    current_id: Option<&str>,
+    expected_size: u64,
+) -> Result<MessageDownloadTarget, String> {
+    if message_id <= 0 || message_id > i32::MAX as i64 {
+        return Err("message_id is required".to_string());
+    }
+    let t0 = std::time::Instant::now();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::mint::read_message_target(bot_id, message_id as i32, current_id, expected_size),
+    )
+    .await
+    .map_err(|_| format!("reading message {message_id} timed out"))??;
+    let file_id = read
+        .file_id
+        .or_else(|| current_id.map(str::to_string))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "message read did not give a file id".to_string())?;
+    log(
+        "download read the message anchor",
+        &serde_json::json!({
+            "short_code": short_code,
+            "bot_id": bot_id,
+            "message_id": message_id,
+            "peer_id": peer_id,
+            "doc_id": read.doc_id,
+            "size": read.doc_size,
+            "ms": t0.elapsed().as_millis() as u64,
+        }),
+    );
+    Ok(MessageDownloadTarget {
+        target: read.target,
+        file_id,
+        message_id,
+        peer_id,
+        row: resolve_shortcode_cached(short_code, bot_id).unwrap_or(Value::Null),
+    })
+}
+
+/// Initial (or forced-fresh) message-first resolve:
+/// resolve-file -> require message_id/peer/bot -> read -> validate.
+///
+/// A missing anchor or a failed/mismatched read buys exactly one `fresh=1` retry.
+/// It never calls sendMedia, a local mint or a legacy force/nocache ladder.
+async fn resolve_download_target(
+    short_code: &str,
+    bot_id: &str,
+    expected_size: u64,
+    current_id: Option<&str>,
+    force_fresh: bool,
+) -> Result<MessageDownloadTarget, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        resolve_download_target_inner(
+            short_code,
+            bot_id,
+            expected_size,
+            current_id,
+            force_fresh,
+        ),
+    )
+    .await
+    .map_err(|_| "message-first resolve timed out".to_string())?
+}
+
+async fn resolve_download_target_inner(
+    short_code: &str,
+    bot_id: &str,
+    expected_size: u64,
+    current_id: Option<&str>,
+    force_fresh: bool,
+) -> Result<MessageDownloadTarget, String> {
+    if short_code.trim().is_empty() || bot_id.trim().is_empty() {
+        return Err("short_code and bot_id are required".to_string());
+    }
+    let mut fresh = force_fresh;
+    const MAX_RESOLVE_ATTEMPTS: u32 = 4;
+    let mut attempts = 0u32;
+    // An anchor-only fresh answer still carries the identity to validate against
+    // from the earlier plain row, but never takes an id from that row.
+    let mut metadata_row = if force_fresh {
+        resolve_shortcode_cached(short_code, bot_id)
+    } else {
+        None
+    };
+    loop {
+        attempts += 1;
+        let (mut row, status) = crate::resolve::resolve_file_once(short_code, bot_id, fresh).await;
+        // A 410 here can mean this lane's bot was deactivated, not that the file
+        // is missing. Retire it and schedule the lane re-enrol, exactly like the
+        // legacy resolve ladder does; otherwise fresh=1 retries a dead bot.
+        if crate::resolve::retire_if_dead(bot_id, &mut row, status) {
+            let reason = row
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the origin refused this bot")
+                .trim()
+                .to_string();
+            return Err(format!("destination bot {bot_id} is dead: {reason}"));
+        }
+        let row = if fresh {
+            metadata_row
+                .as_ref()
+                .map(|base| merge_fresh_resolve_metadata(base, &row))
+                .unwrap_or(row)
+        } else {
+            metadata_row = Some(row.clone());
+            row
+        };
+        let expected_id = {
+            current_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let id = id_of(&row);
+                    if id.is_empty() {
+                        metadata_row
+                            .as_ref()
+                            .map(id_of)
+                            .filter(|id| !id.is_empty())
+                    } else {
+                        Some(id)
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let anchor = match message_anchor(&row, bot_id) {
+            Ok(anchor) if !expected_id.is_empty() => Ok(anchor),
+            Ok(_) => Err("resolve-file did not give a file id to validate against"),
+            Err(why) => Err(why),
+        };
+        let (msg, peer) = match anchor {
+            Ok(anchor) => anchor,
+            Err(why) => {
+                if attempts >= MAX_RESOLVE_ATTEMPTS {
+                    return Err(format!(
+                        "message-first resolve failed for {short_code}/{bot_id} (status {status}): {why}"
+                    ));
+                }
+                log(
+                    "download message anchor missing - refreshing with fresh=1",
+                    &serde_json::json!({
+                        "short_code": short_code,
+                        "bot_id": bot_id,
+                        "status": status,
+                        "reason": why,
+                    }),
+                );
+                fresh = true;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        let want_size = if expected_size > 0 {
+            expected_size
+        } else {
+            jnum(&row, "file_size")
+        };
+        match read_download_target(
+            short_code,
+            bot_id,
+            msg,
+            peer,
+            Some(&expected_id),
+            want_size,
+        )
+        .await
+        {
+            Ok(mut target) => {
+                save_resolve_cache(short_code, bot_id, &row);
+                target.row = row;
+                return Ok(target);
+            }
+            Err(why) => {
+                if attempts >= MAX_RESOLVE_ATTEMPTS {
+                    return Err(format!(
+                        "message-first resolve failed for {short_code}/{bot_id} (status {status}): {why}"
+                    ));
+                }
+                log(
+                    "download message read failed - refreshing with fresh=1",
+                    &serde_json::json!({
+                        "short_code": short_code,
+                        "bot_id": bot_id,
+                        "status": status,
+                        "reason": why,
+                    }),
+                );
+                fresh = true;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+/// A message read is useful only when it rebuilds a different reference. The
+/// same id means Telegram handed back the reference it just refused, so the
+/// caller must ask resolve-file for `fresh=1` instead of retrying that id.
+fn read_refreshed_reference(current_id: &str, new_id: &str) -> bool {
+    !current_id.is_empty() && !new_id.is_empty() && new_id != current_id
+}
+
+/// Mid-body / expired-reference recovery, in the required order:
+/// read the CURRENT message first and rebuild its target; only when that read
+/// fails, mismatches or returns the same dead reference, ask resolve-file for
+/// `fresh=1`, read the new message, and let the caller retry.
+async fn refresh_download_target(
+    short_code: &str,
+    bot_id: &str,
+    expected_size: u64,
+    current_id: &str,
+    current_message_id: i64,
+    peer_id: i64,
+) -> Result<MessageDownloadTarget, String> {
+    if current_message_id > 0 {
+        match read_download_target(
+            short_code,
+            bot_id,
+            current_message_id,
+            peer_id,
+            Some(current_id),
+            expected_size,
+        )
+        .await
+        {
+            Ok(target) if read_refreshed_reference(current_id, &target.file_id) => {
+                log(
+                    "expired reference refreshed by reading the current message",
+                    &serde_json::json!({
+                        "short_code": short_code,
+                        "bot_id": bot_id,
+                        "message_id": current_message_id,
+                    }),
+                );
+                return Ok(target);
+            }
+            Ok(_) => log(
+                "current message still carries the refused reference - asking for fresh=1",
+                &serde_json::json!({
+                    "short_code": short_code,
+                    "bot_id": bot_id,
+                    "message_id": current_message_id,
+                }),
+            ),
+            Err(why) => log(
+                "reading the current message failed - asking for fresh=1",
+                &serde_json::json!({
+                    "short_code": short_code,
+                    "bot_id": bot_id,
+                    "message_id": current_message_id,
+                    "reason": why,
+                }),
+            ),
+        }
+    }
+    resolve_download_target(
+        short_code,
+        bot_id,
+        expected_size,
+        Some(current_id),
+        true,
+    )
+    .await
+}
+
 
 /// How many bytes the FIRST response writes before it starts streaming.
 ///
@@ -1401,28 +1745,6 @@ fn prime_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// One resolve, bounded ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â `None` when it outran the pre-flight's budget.
-async fn resolve_bounded<F>(fut: F, what: &str) -> Option<Value>
-where
-    F: std::future::Future<Output = Value>,
-{
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(PREFLIGHT_RESOLVE_SECS),
-        fut,
-    )
-    .await
-    {
-        Ok(v) => Some(v),
-        Err(_) => {
-            log(
-                "resolve exceeded the pre-flight budget - treating the origin as busy",
-                &serde_json::json!({"what": what, "secs": PREFLIGHT_RESOLVE_SECS}),
-            );
-            None
-        }
-    }
-}
-
 /// Records that `file_id` served real bytes, so the next Range trusts it.
 ///
 /// `verified_at` used to be written only when a whole body finished, and that is
@@ -2069,12 +2391,11 @@ fn jnum(v: &Value, key: &str) -> u64 {
 /// This is the message the media lives in, so an expired `file_reference` can be
 /// re-read instead of re-sent. All zero when this bot never received the file ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â
 /// then no read is possible and only a send can mint a new reference.
-fn src_anchor_of(v: &Value) -> (u64, u64, u64, u64) {
+fn src_anchor_of(v: &Value) -> (u64, u64, u64) {
     (
         jnum(v, "src_peer_id"),
         jnum(v, "src_message_id"),
         jnum(v, "src_updated_at"),
-        jnum(v, "src_bot_id"),
     )
 }
 
@@ -2180,23 +2501,6 @@ fn refuse_limit(
 ///
 /// ponytail: reads the 20 s origin gate, so a genuine miss arriving right after an
 /// outage also answers 503 for at most those 20 s ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the retry gets the real 400/404.
-fn resolve_busy_wait(v: &Value) -> Option<i64> {
-    let retry = jnum(v, "retry_after");
-    if retry > 0 {
-        return Some(retry.clamp(2, 30) as i64);
-    }
-    let text = v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
-    if text.contains("busy")
-        || text.contains("flood")
-        || text.contains("rate limit")
-        || text.contains("rate cap")
-        || text.contains("retry")
-    {
-        return Some(5);
-    }
-    None
-}
-
 fn empty_resolve_refusal(_origin_down_secs: i64) -> (u16, &'static str, &'static str) {
     (
         503,
@@ -2250,17 +2554,6 @@ pub fn plan_download_candidates(
         bot_id.to_string()
     };
     (chosen_bot, candidates)
-}
-
-/// Wall-clock second this process started.
-///
-/// A Telegram `file_reference` is bound to the session that minted it, so an id
-/// stamped before this instant cannot be used by this process at all ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
-/// session that owned it is gone. Lazily fixed at the first download, which is
-/// also the first moment the value matters.
-fn boot_at() -> i64 {
-    static BOOT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *BOOT.get_or_init(now)
 }
 
 /// Public mode opens the whole addon surface; a node can open just downloads.
@@ -2498,44 +2791,17 @@ fn split_plan_parts(plan: Vec<SplitWindow>) -> Vec<SplitWindow> {
 async fn ensure_split_target(
     i: usize,
     parts: &[SplitPart],
-    targets: &[tokio::sync::Mutex<Option<DocTarget>>],
+    targets: &[tokio::sync::Mutex<Option<MessageDownloadTarget>>],
     bot_id: &str,
-) -> Result<DocTarget, String> {
+) -> Result<MessageDownloadTarget, String> {
     let mut slot = targets[i].lock().await;
     if let Some(t) = slot.as_ref() {
         return Ok(t.clone());
     }
     let code = &parts[i].short_code;
-    let mut res = resolve_shortcode_cached(code, bot_id).unwrap_or(Value::Null);
-    let mut id = id_of(&res);
-    if id.is_empty() {
-        // Cheap rung first: `/resolve-files` answers a stored row for THIS bot in
-        // ~200 ms and never relays. The list prewarm warms the sibling parts, so a
-        // tap should not need the ladder at all ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â and when the origin has the row
-        // but this process does not, the ladder was pure waste (measured 12.5 s on
-        // one part before this).
-        let cheap = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            crate::resolve::warmup_resolve_batch(std::slice::from_ref(code), bot_id),
-        )
-        .await;
-        if let Ok(w) = cheap {
-            if let Some(row) = w.results.get(code) {
-                if !id_of(row).is_empty() {
-                    res = row.clone();
-                    id = id_of(&res);
-                }
-            }
-        }
-    }
-    if id.is_empty() {
-        res = resolve_shortcode(code, bot_id, false).await;
-        id = id_of(&res);
-    }
-    if id.is_empty() {
-        return Err(format!("could not resolve part {}", code));
-    }
-    let target = prepare_file_target(&id, parts[i].size)?;
+    let target = resolve_download_target(code, bot_id, parts[i].size, None, false)
+        .await
+        .map_err(|e| format!("could not resolve part {}: {e}", code))?;
     *slot = Some(target.clone());
     Ok(target)
 }
@@ -2587,7 +2853,7 @@ pub async fn zip_probe_ok(
             .collect(),
     );
     let sizes: Vec<u64> = parts.iter().map(|p| p.size).collect();
-    let targets: Arc<Vec<tokio::sync::Mutex<Option<DocTarget>>>> =
+    let targets: Arc<Vec<tokio::sync::Mutex<Option<MessageDownloadTarget>>>> =
         Arc::new((0..parts.len()).map(|_| tokio::sync::Mutex::new(None)).collect());
     let fetcher: crate::split_remux::Fetcher = {
         let entry = entry.clone();
@@ -2609,7 +2875,7 @@ pub async fn zip_probe_ok(
                 .await?;
                 let mut attempt = 0u32;
                 loop {
-                    match fetch_part_windowed(&entry, &bot, &target, pos, want).await {
+                    match fetch_part_windowed(&entry, &bot, &target.target, pos, want).await {
                         Ok(v) => return Ok(v),
                         Err(e) if e.file_reference && attempt == 0 => {
                             attempt += 1;
@@ -2645,7 +2911,7 @@ pub async fn zip_probe_ok(
 async fn serve_zip_split(
     requested_name: &str,
     parts: Arc<Vec<SplitPart>>,
-    targets: Arc<Vec<tokio::sync::Mutex<Option<DocTarget>>>>,
+    targets: Arc<Vec<tokio::sync::Mutex<Option<MessageDownloadTarget>>>>,
     entry: Arc<crate::telegram::BotEntry>,
     bot_id: String,
     total_size: u64,
@@ -2678,7 +2944,7 @@ async fn serve_zip_split(
                 .await?;
                 let mut attempt = 0u32;
                 loop {
-                    match fetch_part_windowed(&entry, &bot, &target, pos, want).await {
+                    match fetch_part_windowed(&entry, &bot, &target.target, pos, want).await {
                         Ok(v) => return Ok(v),
                         Err(e) if e.file_reference && attempt == 0 => {
                             attempt += 1;
@@ -2827,32 +3093,14 @@ async fn serve_zip_split(
                         Ok(t) => t,
                         Err(e) => return Err(e),
                     };
-                    match fetch_part_windowed(&entry, &bot, &target, w.pos, w.want).await {
+                    match fetch_part_windowed(&entry, &bot, &target.target, w.pos, w.want).await {
                         Ok(v) => return Ok((w, v)),
                         Err(e) => {
                             if e.file_reference && attempt == 0 {
                                 attempt += 1;
-                                let code = parts[w.part].short_code.clone();
-                                // CHANGE 1: re-send the id this window already
-                                // holds; the origin's forced re-mint only when
-                                // that mint returns None.
-                                let held = held_id(&code, &bot);
-                                invalidate_resolve_cache(&code, &bot);
-                                if let Ok(mut slot) = targets[w.part].try_lock() {
-                                    *slot = None;
-                                }
-                                let fresh = resolve_shortcode_fresh_from(
-                                    &code,
-                                    &bot,
-                                    Some(held.as_str()),
-                                )
-                                .await;
-                                let id = id_of(&fresh);
-                                if !id.is_empty() {
-                                    if let Ok(t) = prepare_file_target(&id, parts[w.part].size) {
-                                        *targets[w.part].lock().await = Some(t);
-                                        continue;
-                                    }
+                                match refresh_split_target(w.part, parts.as_ref().as_slice(), targets.as_ref().as_slice(), &bot).await {
+                                    Ok(_) => continue,
+                                    Err(e) => return Err(format!("part {} at {}: {}", w.part + 1, w.pos, e)),
                                 }
                             }
                             return Err(format!("part {} at {}: {}", w.part + 1, w.pos, e.message));
@@ -3088,7 +3336,7 @@ async fn serve_indexed_remux(
 async fn serve_remux_split(
     requested_name: &str,
     parts: Arc<Vec<SplitPart>>,
-    targets: Arc<Vec<tokio::sync::Mutex<Option<DocTarget>>>>,
+    targets: Arc<Vec<tokio::sync::Mutex<Option<MessageDownloadTarget>>>>,
     entry: Arc<crate::telegram::BotEntry>,
     bot_id: String,
     total_size: u64,
@@ -3123,7 +3371,7 @@ async fn serve_remux_split(
                 .await?;
                 let mut attempt = 0u32;
                 loop {
-                    match fetch_part_windowed(&entry, &bot, &target, pos, want).await {
+                    match fetch_part_windowed(&entry, &bot, &target.target, pos, want).await {
                         Ok(v) => return Ok(v),
                         Err(e) if e.file_reference && attempt == 0 => {
                             attempt += 1;
@@ -3258,32 +3506,36 @@ async fn serve_remux_split(
     })
 }
 
-/// Drop a cached reference and refresh it. Used when Telegram answers
-/// `FILE_REFERENCE_EXPIRED` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a normal event after the resolve cache ages out.
+/// Refresh one split part after Telegram refused its file reference.
 ///
-/// CHANGE 1: the local re-send goes first, from the id this part is already
-/// using, and the origin's `force=1&nocache=1` re-mint is reached only when the
-/// mint returns `None` (nothing local, or a refused send = a dead id).
+/// Read the part's stored message first and rebuild the target from that
+/// document. Only when the read fails, mismatches or returns the same reference
+/// does it ask resolve-file for `fresh=1`, read the new message and retry.
 async fn refresh_split_target(
     i: usize,
     parts: &[SplitPart],
-    targets: &[tokio::sync::Mutex<Option<DocTarget>>],
+    targets: &[tokio::sync::Mutex<Option<MessageDownloadTarget>>],
     bot_id: &str,
-) -> Result<DocTarget, String> {
+) -> Result<MessageDownloadTarget, String> {
     let code = &parts[i].short_code;
-    let held = held_id(code, bot_id);
-    invalidate_resolve_cache(code, bot_id);
-    if let Ok(mut slot) = targets[i].try_lock() {
-        *slot = None;
-    }
-    let fresh = resolve_shortcode_fresh_from(code, bot_id, Some(held.as_str())).await;
-    let id = id_of(&fresh);
-    if id.is_empty() {
-        return Err(format!("could not refresh part {}", code));
-    }
-    let target = prepare_file_target(&id, parts[i].size)?;
-    *targets[i].lock().await = Some(target.clone());
-    Ok(target)
+    let mut slot = targets[i].lock().await;
+    let current = slot.clone();
+    let (held, msg_id, peer_id) = match current {
+        Some(t) => (t.file_id, t.message_id, t.peer_id),
+        None => (String::new(), 0, 0),
+    };
+    let fresh = refresh_download_target(
+        code,
+        bot_id,
+        parts[i].size,
+        &held,
+        msg_id,
+        peer_id,
+    )
+    .await
+    .map_err(|e| format!("could not refresh part {}: {e}", code))?;
+    *slot = Some(fresh.clone());
+    Ok(fresh)
 }
 
 /// Warm every part of a joined set as soon as playback starts.
@@ -3294,21 +3546,20 @@ async fn refresh_split_target(
 /// but in the normal case the boundary never pays a resolve.
 async fn warm_split_targets(
     parts: &[SplitPart],
-    targets: &[tokio::sync::Mutex<Option<DocTarget>>],
+    targets: &[tokio::sync::Mutex<Option<MessageDownloadTarget>>],
     bot_id: &str,
 ) {
-    let codes: Vec<String> = parts.iter().map(|p| p.short_code.clone()).collect();
-    let _ = crate::resolve::resolve_shortcodes_batch(&codes, bot_id, 8).await;
     for i in 0..parts.len() {
         let _ = ensure_split_target(i, parts, targets, bot_id).await;
     }
 }
 
-/// First 64 bytes of one part, with one fresh resolve on an expired reference.
+/// First 64 bytes of one part. An expired reference is refreshed by the same
+/// read-the-current-message-first helper all split parts use.
 async fn fetch_split_head(
     i: usize,
     parts: &[SplitPart],
-    targets: &[tokio::sync::Mutex<Option<DocTarget>>],
+    targets: &[tokio::sync::Mutex<Option<MessageDownloadTarget>>],
     entry: &Arc<crate::telegram::BotEntry>,
     bot_id: &str,
 ) -> Result<Vec<u8>, String> {
@@ -3316,7 +3567,7 @@ async fn fetch_split_head(
     let mut attempt = 0u32;
     loop {
         let (client, _gate) = entry.pick_slot();
-        match crate::telegram::fetch_range(&client, &target, 0, 64).await {
+        match crate::telegram::fetch_range(&client, &target.target, 0, 64).await {
             Ok(v) => return Ok(v),
             Err(e) if e.file_reference && attempt == 0 => {
                 attempt += 1;
@@ -3448,7 +3699,7 @@ async fn handle_split_download(
     };
 
     let parts = Arc::new(parts);
-    let targets: Arc<Vec<tokio::sync::Mutex<Option<DocTarget>>>> = Arc::new(
+    let targets: Arc<Vec<tokio::sync::Mutex<Option<MessageDownloadTarget>>>> = Arc::new(
         (0..part_count)
             .map(|_| tokio::sync::Mutex::new(None))
             .collect(),
@@ -3668,31 +3919,14 @@ async fn handle_split_download(
                             Ok(t) => t,
                             Err(e) => return Err(e),
                         };
-                    match fetch_part_windowed(&entry, &bot, &target, w.pos, w.want).await {
+                    match fetch_part_windowed(&entry, &bot, &target.target, w.pos, w.want).await {
                         Ok(v) => return Ok((w, v)),
                         Err(e) => {
                             if e.file_reference && attempt == 0 {
                                 attempt += 1;
-                                let code = parts[w.part].short_code.clone();
-                                // CHANGE 1: local re-send of the id in hand
-                                // first; the origin only when it returns None.
-                                let held = held_id(&code, &bot);
-                                invalidate_resolve_cache(&code, &bot);
-                                if let Ok(mut slot) = targets[w.part].try_lock() {
-                                    *slot = None;
-                                }
-                                let fresh = resolve_shortcode_fresh_from(
-                                    &code,
-                                    &bot,
-                                    Some(held.as_str()),
-                                )
-                                .await;
-                                let id = id_of(&fresh);
-                                if !id.is_empty() {
-                                    if let Ok(t) = prepare_file_target(&id, parts[w.part].size) {
-                                        *targets[w.part].lock().await = Some(t);
-                                        continue;
-                                    }
+                                match refresh_split_target(w.part, parts.as_ref().as_slice(), targets.as_ref().as_slice(), &bot).await {
+                                    Ok(_) => continue,
+                                    Err(e) => return Err(format!("part {} at {}: {}", w.part + 1, w.pos, e)),
                                 }
                             }
                             return Err(format!("part {} at {}: {}", w.part + 1, w.pos, e.message));
@@ -3784,6 +4018,10 @@ struct LaneIo {
     /// made the origin's stored (stale) id look "new" on every retry and kept
     /// the ladder from ever reaching the `fresh=1` rung.
     id: std::sync::RwLock<String>,
+    /// The message anchor this lane's target was read from. An expired reference
+    /// is refreshed by reading this message first, before asking for `fresh=1`.
+    message_id: std::sync::RwLock<i64>,
+    peer_id: std::sync::RwLock<i64>,
     /// Consecutive refreshes that gave no NEW id (empty, or the very id the
     /// part failed with). After LANE_REFRESH_FAIL_LIMIT the lane cools down so a
     /// flood-waited fleet cannot spin one refresh+origin call per failed part.
@@ -3908,6 +4146,8 @@ impl LaneIo {
         target: crate::telegram::DocTarget,
         bot: String,
         id: String,
+        message_id: i64,
+        peer_id: i64,
     ) -> Self {
         Self {
             lane,
@@ -3915,6 +4155,8 @@ impl LaneIo {
             target: tokio::sync::RwLock::new(target),
             bot,
             id: std::sync::RwLock::new(id),
+            message_id: std::sync::RwLock::new(message_id),
+            peer_id: std::sync::RwLock::new(peer_id),
             refresh_fails: std::sync::atomic::AtomicU32::new(0),
             refresh_cool_until_ms: std::sync::atomic::AtomicU64::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -3966,350 +4208,40 @@ fn pick_lane(lanes: &[std::sync::Arc<LaneIo>], tried: &[usize]) -> Option<usize>
 /// `resolve-file` answered it for a minute, and the lane was dropped for the
 /// whole body. Three tries over ~1.2 s turns that into a lane that joins late
 /// instead of a body that runs single-lane.
-const LANE_MINT_ATTEMPTS: u32 = 3;
-
-/// The origin's minted id for this `(file, bot)`, bounded.
-async fn origin_lane_id(short_code: &str, bot: &str, held: &str, forced: bool) -> String {
-    let fut = async {
-        if forced {
-            return resolve_shortcode_forced(short_code, bot, Some(held)).await;
-        }
-        // STORED ID FIRST.
-        //
-        // A lane used to open with `resolve_shortcode_fresh_from`, i.e.
-        // `force=1&nocache=1`: the origin re-mints the reference with a send of
-        // its own for every lane, on every body start. That is the call the origin
-        // answers `503 Server busy resolving file` to when six lanes ask at once
-        // (measured 2026-11-28: `wanted: 6`, `lanes: 2`), and it discards the row
-        // the list-time prewarm had just created for this bot. The plain resolve
-        // READS that row ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â a cached hit at the origin with no send ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â so the forced
-        // mint is demoted to the fallback for a row that is genuinely gone.
-        let plain = resolve_shortcode(short_code, bot, false).await;
-        if !id_of(&plain).is_empty() {
-            return plain;
-        }
-        log(
-            "lane has no stored id - re-minting it at the origin",
-            &serde_json::json!({"bot_id": bot, "short_code": short_code}),
-        );
-        resolve_shortcode_fresh_from(short_code, bot, Some(held)).await
-    };
-    // fresh=1 can run the origin's walk (up to 20 s); the 8 s cap would cut it off.
-    let budget = if forced { 30 } else { 8 };
-    match tokio::time::timeout(std::time::Duration::from_secs(budget), fut).await {
-        Ok(v) => id_of(&v),
-        Err(_) => {
+/// PROBE: run the expired-reference refresh seam for a pair expected to hold an
+/// anchor. Kept as a diagnostic route; real lane refreshes use the stored message
+/// id and read that message first.
+pub(crate) async fn probe_refresh_lane(short_code: &str, bot: &str, held: &str) -> String {
+    match resolve_download_target(short_code, bot, 0, Some(held), true).await {
+        Ok(t) => t.file_id,
+        Err(e) => {
             log(
-                "lane file_id mint timed out",
-                &serde_json::json!({"bot_id": bot, "short_code": short_code}),
+                "probe lane refresh failed",
+                &serde_json::json!({"short_code": short_code, "bot_id": bot, "reason": e}),
             );
             String::new()
         }
     }
 }
 
-/// SEND the origin's id from this bot, so the reference is genuinely its own.
-///
-/// `mint.rs::mint()` decodes the id, sends it with `messages.sendMedia`, and takes
-/// the `file_reference` off the REPLY document ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â that send is the step that makes
-/// the reference this session's. The origin's id is minted by ITS session and
-/// answers 400 `FILE_REFERENCE_EXPIRED` on our first part when used directly, and
-/// re-sending a DIFFERENT bot's id answers `MEDIA_EMPTY`. The origin's own id is
-/// therefore the only source a lane can send.
-async fn send_lane_id(short_code: &str, bot: &str, source: &str) -> Option<String> {
-    if source.trim().is_empty() {
-        return None;
-    }
-    crate::mint::resend(short_code, bot, source, "origin_id").await
-}
-
-/// The origin's `force=1&nocache=1` answer, converted into OUR reference.
-///
-/// The origin answers an id minted for this bot, but a `file_reference` is only
-/// readable from the session that produced it: measured 2026-11-28 on a cold
-/// title, using the raw answer made two lanes serve 0 bytes with 77/78
-/// `FILE_REFERENCE_EXPIRED` parts each. So the raw id is SENT once and the reply's
-/// reference is what the lane uses ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the same rule as the `fresh=1` rung. A refused
-/// send keeps the raw id as the last resort; the warm-up probe converts it later.
-async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<String> {
-    // READ THE MESSAGE THE ORIGIN NAMES BEFORE SPENDING A SEND (2026-11-30).
-    //
-    // The forced answer carries `src_message_id` ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the message the origin's own
-    // delivery created ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â and a bot can read a message it received. Reading it gives an
-    // id bound to OUR session without a `sendMedia`; measured 117 ms against 1-2 s for
-    // the send, and the first tap of a cold body is dozens of these.
-    let body = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        crate::resolve::resolve_shortcode_forced(short_code, bot, Some(held)),
-    )
-    .await
-    .ok()?;
-    let raw = id_of(&body);
-    if raw.is_empty() {
-        return None;
-    }
-    let msg_id = jnum(&body, "src_message_id") as i32;
-    let peer_id = jnum(&body, "src_peer_id") as i64;
-    if msg_id > 0 {
-        if let Some(ours) =
-            crate::mint::renew_from_message(bot, short_code, msg_id, peer_id, &raw).await
-        {
-            if !ours.is_empty() {
-                log(
-                    "lane id rebuilt by reading the message the origin named - no send",
-                    &serde_json::json!({"bot_id": bot, "short_code": short_code, "msg_id": msg_id}),
-                );
-                return Some(ours);
-            }
-        }
-    }
-    // GUARD `messages.sendMedia`: a bot whose mint is parked by a FLOOD_WAIT
-    // cannot send (the send is refused before it reaches Telegram). Keep the
-    // origin's id instead of spending the call; the next refresh rung asks
-    // `fresh=1` again.
-    if crate::mint::suppress_remaining(bot) > 0
-        || crate::session::flood_remaining_for(bot) > 0
-    {
-        log(
-            "lane mint skipped - bot flood-waited, keeping the origin's id",
-            &serde_json::json!({"bot_id": bot, "short_code": short_code}),
-        );
-        return Some(raw);
-    }
-    match send_lane_id(short_code, bot, &raw).await {
-        Some(ours) => Some(ours),
-        None => {
-            log(
-                "force mint answered but the send was refused - keeping the raw id to convert on probe",
-                &serde_json::json!({"bot_id": bot, "short_code": short_code}),
-            );
-            Some(raw)
-        }
-    }
-}
-
-/// One lane's file id.
-///
-/// Rungs, warmest first: an id this process minted ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ the origin's STORED row for
-/// this bot (used as-is) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ `force=1&nocache=1` (used as-is) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ a local send of the
-/// body's id when the origin is silent.
-///
-/// An empty answer means "ask again" (`lane_io_for` retries) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â never that the lane
-/// is unusable.
-async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
-    // STAGE TIMING (2026-11-30): cold first touch sits at ~26.6 s no matter what
-    // else changes, which is the shape of a fixed sequence of 6 s timeouts. These
-    // four lines say which rung owns the time instead of guessing again.
-    let pm_t0 = std::time::Instant::now();
-    // A bot whose `messages.sendMedia` is parked by a FLOOD_WAIT cannot mint:
-    // the cached/local id rungs are all the send path, so with the bot parked
-    // they are skipped and the origin's `fresh=1` (its own accounts) is the rung
-    // that produces the new reference, which the read rung then makes ours.
-    let suppressed = crate::mint::suppress_remaining(bot) > 0
-        || crate::session::flood_remaining_for(bot) > 0;
-    if let Some(id) = crate::mint::live(short_code, bot) {
-        if !suppressed {
-            // Warmest possible: an id this bot already minted in this process.
-            log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
-            return id;
-        }
-    }
-    // THE TWO ORIGIN RUNGS RUN CONCURRENTLY (2026-11-30).
-    //
-    // Measured on a cold code: `stored` spent 8 016 ms and answered nothing, then
-    // `forced` spent another 13.6 s on top of it - 21.7 s of sequential waiting for
-    // two independent questions to the same origin. They do not depend on each
-    // other: the stored row is a read and the forced mint is a write. Asking both
-    // at once costs the slower one (~13.6 s) instead of the sum, and the stored
-    // answer still wins when it exists.
-    // A STORED ROW IS A FAST READ; A MISS MUST NOT COST 8 s (2026-11-30).
-    //
-    // `origin_lane_id(plain)` carries an 8 s timeout and, on a miss, makes a SECOND
-    // origin call (fresh_from) inside that same budget. On a cold code that is 8 s
-    // spent to learn "there is no row" ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â measured 8 016 ms, got=false ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â before the
-    // forced rung has even been looked at. Two seconds is generous for a cache read;
-    // if it misses, the forced mint (which runs concurrently) owns the wait.
-    // FIRST USABLE ANSWER WINS, NOT THE SLOWER ONE (2026-11-30).
-    //
-    // This was `tokio::join!`, which waits for BOTH rungs: a stored row that
-    // FIRST USABLE ORIGIN ANSWER WINS (2026-11-30).
-    //
-    // Sequential, these two cost 8 016 ms + 13.6 s = 21.7 s on a cold code, and the
-    // join! that replaced them made every WARM lane wait ~6 s for a mint it never
-    // needed (measured: stored=true, ms=6097). The rungs own their strings so they
-    // can be boxed into one FuturesUnordered: the first non-empty id returns and the
-    // loser is dropped.
-    type PmRung = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
-    let mut pm_rungs: futures_util::stream::FuturesUnordered<PmRung> =
-        futures_util::stream::FuturesUnordered::new();
-    {
-        let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
-        let forced = suppressed;
-        pm_rungs.push(Box::pin(async move {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(if forced { 20_000 } else { 700 }),
-                // Parked send: `force=1&nocache=1` -> the refresh ladder, which
-                // asks `fresh=1` FIRST (see `refresh_rungs`) and mints through the
-                // origin's accounts. Not parked: the cheap stored row.
-                origin_lane_id(&sc, &b, &h, forced),
-            )
-            .await
-            {
-                Ok(v) if !v.is_empty() => Some(v),
-                Ok(_) => None,
-                Err(_) => {
-                    log("mint_lane stored short-budget miss", &serde_json::json!({"bot_id": b, "short_code": sc}));
-                    None
-                }
-            }
-        }));
-    }
-    // `forced_mint_id` USED TO RACE HERE. It is the origin's `force=1&nocache=1`,
-    // i.e. a real send ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the slowest rung there is (measured 4-8 s, and 10 s on a
-    // MEDIA_EMPTY code). Racing it against the cheap rungs meant a cold tap could
-    // start an origin send even when a 63 ms read would have answered.
-    // It now runs ONLY after both cheap rungs have failed (below).
-    // The cheapest rung of all: read back the message this client itself sent
-    // (~58-67 ms, no send). It races the origin rungs, so a warm anchor can reach
-    // the first byte without waiting for any mint.
-    {
-        let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
-        pm_rungs.push(Box::pin(async move {
-            crate::mint::refresh_by_read(&b, &sc, &h).await
-        }));
-    }
-    while let Some(next) = futures_util::StreamExt::next(&mut pm_rungs).await {
-        if let Some(id) = next {
-            if !id.is_empty() {
-                // CACHE THE ID WE JUST PAID FOR (2026-11-30). A pre-flight that then
-                // fails with FILE_REFERENCE_EXPIRED answers a retryable 503; without
-                // this, the retry paid the origin mint a second time (13.9 s again).
-                // With it, the retry hits `mint::live()` in microseconds.
-                crate::mint::remember(short_code, bot, &id);
-                log("mint_lane first-usable", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
-                return id;
-            }
-        }
-    }
-    // LAST RESORT, IN ORDER (2026-11-30).
-    //
-    //   1. the origin's `force=1&nocache=1` mint ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â a SEND, the slowest rung, and
-    //      on an anchor-bearing code it answers `use_message_id` instead of an id
-    //      (the byte path's `read_only_msg` then reads that message, so the send is
-    //      never made);
-    //   2. one local `sendMedia` with the body's own id.
-    //
-    // Only reached when the stored row AND the read both failed, which is the
-    // definition of "nothing cheap works".
-    let forced = forced_mint_id(short_code, bot, held).await;
-    if let Some(id) = forced {
-        if !id.is_empty() {
-            crate::mint::remember(short_code, bot, &id);
-            log(
-                "mint_lane forced mint (last resort) answered",
-                &serde_json::json!({
-                    "bot_id": bot,
-                    "short_code": short_code,
-                    "ms": pm_t0.elapsed().as_millis() as u64,
-                }),
-            );
-            return id;
-        }
-    }
-    // LAST RUNG: one local send with the body's own id. Without it a cold code
-    // answered 503 at 14.0 s instead of 206: the origin had not minted, so this is
-    // the only remaining source. 6 s is a better price than no first byte.
-    // A FLOOD_WAIT-parked bot cannot send at all: skip the call.
-    if suppressed {
-        log(
-            "mint_lane resend skipped - bot flood-waited",
-            &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}),
-        );
-        return String::new();
-    }
-    let last = crate::mint::resend(short_code, bot, held, "lane").await;
-    log("mint_lane resend", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64, "got": last.is_some()}));
-    last.unwrap_or_default()
-}
-/// origin is retried rather than allowed to fail the part.
-///
-/// The force answer is tried DIRECTLY first; a 400 on it means this session cannot
-/// read it, so ONE `sendMedia` converts it (see `lane_io_for`). Mid-body is the
-/// expensive path already, so the send is not worth probing for first.
-/// PROBE: run the mid-stream refresh seam for a pair that is expected to hold an
-/// anchor, so "the read path is what heals a lane" is observed rather than assumed.
-pub(crate) async fn probe_refresh_lane(short_code: &str, bot: &str, held: &str) -> String {
-    refresh_lane_id(short_code, bot, held).await
-}
-
-async fn refresh_lane_id(short_code: &str, bot: &str, held: &str) -> String {
-    // READ FIRST. A dead reference on a file this client itself sent can be renewed
-    // by reading that message back ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â measured 58-67 ms, no send, no relay. Mid-body
-    // it is the difference between a part that resumes and one that queues behind
-    // the origin's mint.
-    if let Some(id) = crate::mint::refresh_by_read(bot, short_code, held).await {
-        if !id.is_empty() {
-            crate::mint::remember(short_code, bot, &id);
-            log(
-                "lane refresh used a read, not a send",
-                &serde_json::json!({"bot_id": bot, "short_code": short_code}),
-            );
-            return id;
-        }
-    }
-    let mut id = String::new();
-    for attempt in 0..LANE_MINT_ATTEMPTS {
-        if attempt > 0 {
-            let wait = 400 * u64::from(attempt);
-            log(
-                "lane refresh busy - retrying",
-                &serde_json::json!({"bot_id": bot, "attempt": attempt + 1, "wait_ms": wait}),
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-        }
-        let raw = forced_mint_id(short_code, bot, held).await.unwrap_or_default();
-        if raw.is_empty() {
-            continue;
-        }
-        id = send_lane_id(short_code, bot, &raw)
-            .await
-            .unwrap_or(raw);
-        if !id.is_empty() {
-            break;
-        }
-    }
-    id
-}
-
-/// Boot a lane's bot and mint ITS OWN reference for this file.
-///
-/// Bounded: a cold lane's mint is a resolve plus a send, and a lane that cannot
-/// answer in 8 s must not delay a body the other lanes could already serve.
+/// Boot a lane's bot and resolve ITS target through the message-first flow: ask
+/// resolve-file for the anchor, then read that message with the lane bot's own
+/// session. No sendMedia and no local-mint rung participates.
 async fn lane_io_for(
     lane: std::sync::Arc<crate::lanes::Lane>,
     short_code: &str,
     size: u64,
-    held: &str,
 ) -> Option<LaneIo> {
     let bot = lane.bot_id();
     if bot.is_empty() {
         return None;
     }
-    // A body's lanes are part of serving THIS player, so their mints get the same
-    // treatment as the body's own resolve: probe the origin instead of being
-    // fast-failed by a gate some earlier request armed. Measured 2026-11-29: with the
-    // gate armed, four of six lanes answered `resolve skipped - origin down` and
-    // served 0 bytes for the whole body.
     crate::httpc::wp_clear_origin_down();
     let entry = match lane.pool.get(&bot).await {
         Some(e) => e,
         None => {
-            // DO NOT BOOT A LANE INSIDE A BODY. `boot()` dials Telegram, may log in,
-            // and waits out DC candidates ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â during a reconnect that is the 6 s
-            // `MINT_TIMEOUT` the handoff measured across seven lanes, while the body's
-            // first byte waited for it. A lane that is not ALREADY booted is skipped for
-            // this body and warmed in the background, so the next body has it. The
-            // primary lane (the pre-flight's own bot/reference) is unaffected.
+            // Do not boot a lane inside a body: that can wait for login while the
+            // primed bytes are already ready. Warm it in the background instead.
             let pool = lane.pool.clone();
             let boot_bot = bot.clone();
             let api_id = lane.api_id;
@@ -4327,83 +4259,22 @@ async fn lane_io_for(
             return None;
         }
     };
-    // Mint through THIS bot's own session first.
-    //
-    // The origin's `fresh=1` mint re-sends the document from the ORIGIN's
-    // session, and the reference it returns is bound to that session: the first
-    // `upload.getFile` from ours answers 400 `FILE_REFERENCE_EXPIRED`. MEASURED
-    // 2026-11-26, every lane, every request: origin mint 200, first body part
-    // 400, at 512 KB (the primed head). `mint::resend` sends the same document
-    // from OUR session (~100-390 ms) and returns a reference that is ours.
-    // The origin answers `503 Server busy resolving file` under load. That is a
-    // QUEUE signal, not a failure: the retry is what heals it. An empty mint is
-    // therefore retried here instead of costing the body this lane.
-    let mut id = String::new();
-    for attempt in 0..LANE_MINT_ATTEMPTS {
-        if attempt > 0 {
-            let wait = 400 * u64::from(attempt);
-            log(
-                "lane mint busy - retrying",
-                &serde_json::json!({
-                    "api_id": lane.api_id,
-                    "bot_id": bot,
-                    "attempt": attempt + 1,
-                    "wait_ms": wait,
-                }),
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-        }
-        id = mint_lane_id(short_code, &bot, held).await;
-        if !id.is_empty() {
-            break;
-        }
-    }
-    // A lane is NEVER dropped for a reference it could not mint.
-    //
-    // The shortcode resolves for the install, so it resolves for every lane ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the
-    // only thing a lane lacks is a reference minted by ITS session. Starting from
-    // the id the body already holds gives the lane a target that is wrong for it
-    // and right for the file: its first part answers 400, the refresh re-mints
-    // through its own session, and it joins from there. Dropping the lane instead
-    // is what made a busy origin turn a four-lane body into a one-lane body.
-    let mut current_id = if id.is_empty() {
-        log(
-            "lane has no id of its own yet - starting from the body's reference to heal on first part",
-            &serde_json::json!({"api_id": lane.api_id, "short_code": short_code}),
-        );
-        held.to_string()
-    } else {
-        id
-    };
-    if current_id.is_empty() {
-        log(
-            "lane has neither its own id nor a body reference to start from",
-            &serde_json::json!({"api_id": lane.api_id, "short_code": short_code}),
-        );
-        return None;
-    }
-    let mut target = match crate::telegram::prepare_file_target(&current_id, size) {
+    let resolved = match resolve_download_target(short_code, &bot, size, None, false).await {
         Ok(t) => t,
         Err(e) => {
             log(
-                "lane file target was refused",
-                &serde_json::json!({"api_id": lane.api_id, "error": e}),
+                "lane message-first resolve failed",
+                &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "reason": e}),
             );
             return None;
         }
     };
-    // WARM-UP, not a gate.
-    //
-    // A lane whose reference is not its own answers 400 `FILE_REFERENCE_EXPIRED`
-    // on the first probe. Measured 2026-11-28 on a cold title: `force=1&nocache=1`
-    // answers an id that this session cannot read, and using it directly made two
-    // lanes serve 0 bytes with 77/78 refused parts each while the refresh kept
-    // asking for another direct id. A refused probe is therefore answered with ONE
-    // `sendMedia` of the id the lane is HOLDING (not the body's id, which belongs
-    // to another bot and answers MEDIA_EMPTY): the reply's reference is ours, and
-    // it is cached and upserted like any other mint. A lane whose id is already
-    // ours (a stored/upserted row) passes this probe and never sends.
-    let mut target = target;
+    let mut target = resolved.target;
+    let mut current_id = resolved.file_id;
+    let mut current_msg = resolved.message_id;
+    let mut current_peer = resolved.peer_id;
+    // WARM-UP, not a gate: one 4 KB read validates the new target. If that read
+    // sees an expired reference, the same read-current-then-fresh helper renews it.
     for attempt in 0..2u32 {
         let (client, gate) = entry.pick_slot();
         match crate::telegram::fetch_range_gated(&client, gate.as_ref(), &target, 0, 4096).await {
@@ -4420,62 +4291,84 @@ async fn lane_io_for(
                         "flood_wait": e.flood_wait,
                     }),
                 );
+                if e.file_reference && attempt == 0 {
+                    match refresh_download_target(
+                        short_code,
+                        &bot,
+                        size,
+                        &current_id,
+                        current_msg,
+                        current_peer,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => {
+                            target = fresh.target;
+                            current_id = fresh.file_id;
+                            current_msg = fresh.message_id;
+                            current_peer = fresh.peer_id;
+                            continue;
+                        }
+                        Err(why) => log(
+                            "lane warm-up reference refresh failed",
+                            &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "reason": why}),
+                        ),
+                    }
+                }
                 if attempt == 1 {
                     log(
                         "lane still warming - keeping it in the body to heal on retry",
                         &serde_json::json!({"api_id": lane.api_id, "bot_id": bot}),
                     );
-                    break;
+                } else {
+                    log(
+                        "lane reference stale - keeping it in the body to heal (no send before first byte)",
+                        &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "error": e.message}),
+                    );
                 }
-                // DO NOT BLOCK THE FIRST BYTE ON A MINT (2026-11-30).
-                //
-                // This awaited mint::resend() - a real sendMedia capped at 6 s -
-                // for every lane before the body could start. On a cold code every
-                // lane paid it, in waves, and the first byte landed at 26-27 s
-                // (log: "local refresh timed out ... source=lane_direct timeout_secs=6"
-                // from the same bots four times over). The body already has a
-                // mid-body refresh path (CHANGE 1, `refreshed_ids`) that heals a dead
-                // reference on the first failed part, so the mint belongs there.
-                log(
-                    "lane reference stale - keeping it in the body to heal (no mint before first byte)",
-                    &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "error": e.message}),
-                );
                 break;
             }
         }
     }
     log(
-        "lane reference minted for this body",
-        &serde_json::json!({"api_id": lane.api_id, "bot_id": bot}),
+        "lane reference resolved from its message anchor",
+        &serde_json::json!({"api_id": lane.api_id, "bot_id": bot, "message_id": current_msg}),
     );
-    Some(LaneIo::new(lane, entry, target, bot, current_id))
+    Some(LaneIo::new(
+        lane,
+        entry,
+        target,
+        bot,
+        current_id,
+        current_msg,
+        current_peer,
+    ))
 }
 
-/// One selected lane for a body. The lane that already served the preflight
-/// keeps its entry and its id: re-minting would spend an origin round-trip AND
-/// invalidate the reference the primed head was read with.
-#[allow(clippy::too_many_arguments)]
-async fn body_lane(
-    lane: std::sync::Arc<crate::lanes::Lane>,
-    short_code: String,
-    size: u64,
-    held: String,
-    primary_api_id: i32,
-    primary_bot: String,
-    primary_entry: std::sync::Arc<crate::telegram::BotEntry>,
-    primary_target: crate::telegram::DocTarget,
-    primary_id: String,
+/// Wait for the first lane that resolved a usable message target. Every lane is
+/// equal: every usable lane joins the same race.
+async fn first_lane_winner(
+    pending: &mut HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)>,
+    deadline: std::time::Instant,
 ) -> Option<LaneIo> {
-    if lane.api_id == primary_api_id && !primary_bot.is_empty() {
-        return Some(LaneIo::new(
-            lane,
-            primary_entry,
-            primary_target,
-            primary_bot,
-            primary_id,
-        ));
+    loop {
+        let done: Vec<i32> = pending
+            .iter()
+            .filter(|(_, (_, handle))| handle.is_finished())
+            .map(|(api_id, _)| *api_id)
+            .collect();
+        for api_id in done {
+            if let Some((_, handle)) = pending.remove(&api_id) {
+                if let Ok(Some(io)) = handle.await {
+                    return Some(io);
+                }
+            }
+        }
+        if pending.is_empty() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    lane_io_for(lane, &short_code, size, &held).await
 }
 
 pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
@@ -4543,6 +4436,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     {
         short_code = encoded.clone();
     }
+    // A short_code download is always target-selected by resolve-file + the
+    // message read below. A file_id in the payload/cache is only metadata here;
+    // direct file_id-only downloads (no short_code) still use their own id.
+    if !short_code.is_empty() {
+        file_id.clear();
+    }
 
     // Public stream rows name this host, but the bytes belong on a node. Choose
     // the node here, once per actual download request, so playback is spread
@@ -4570,13 +4469,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     };
     // (peer_id, message_id, updated_at, bot_id) from whichever resolve row is used,
     // so the log can show whether this bot holds a readable anchor at all.
-    let mut src_anchor = (0u64, 0u64, 0u64, 0u64);
-    // Set when the origin answered `fresh=1` with `use_message_id`: it saved a
-    // relay send and handed back a message this bot can read instead.
-    let mut read_only_msg: u64 = 0;
-    // The peer that message lives in, so the anchor we store after a successful
-    // read is complete and the next refresh is local.
-    let mut read_only_peer: i64 = 0;
+    let mut src_anchor = (0u64, 0u64, 0u64);
+    // The message-first target selected before the first byte, plus the anchor
+    // needed to read that message again when a reference expires mid-body.
+    let mut message_target: Option<MessageDownloadTarget> = None;
+    let mut current_msg_id: i64 = 0;
+    let mut current_peer_id: i64 = 0;
+    let mut winner_lane: Option<LaneIo> = None;
 
     // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Start the lanes' cold start NOW, in parallel with the pre-flight ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
     //
@@ -4585,24 +4484,48 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // cold and dropped every lane whose mint missed the 6 s setup window
     // (`wanted: 6`, `lanes: 3`, 8.3 s to first byte). Widening that window is not
     // the fix ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it is first-byte latency for every viewer ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â so the work is
-    // OVERLAPPED: each non-primary lane starts minting here, and the body start
+    // OVERLAPPED: every usable lane starts resolving here, and the body start
     // awaits these handles with only the REMAINDER of the window.
     let mut lane_premint: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
         HashMap::new();
-    if !short_code.is_empty() && file_size > 0 && ctx.qs("lane").trim().is_empty() {
-        if let Some(reg) = crate::lanes::registry() {
-            let primary = reg.default_lane().api_id;
-            for lane in reg.lanes() {
-                if lane.api_id == primary || !lane.usable() {
-                    continue;
+    if !short_code.is_empty() {
+        let ready_deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut settle_until = None;
+        loop {
+            if let Some(reg) = crate::lanes::registry() {
+                let pinned = ctx
+                    .qs("lane")
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|v| *v > 0);
+                for lane in reg.lanes() {
+                    if lane_premint.contains_key(&lane.api_id)
+                        || pinned.is_some_and(|id| id != lane.api_id)
+                        || !lane.usable()
+                    {
+                        continue;
+                    }
+                    let api_id = lane.api_id;
+                    let code = short_code.clone();
+                    let size = file_size;
+                    let started = std::time::Instant::now();
+                    let handle = tokio::spawn(async move { lane_io_for(lane, &code, size).await });
+                    lane_premint.insert(api_id, (started, handle));
                 }
-                let api_id = lane.api_id;
-                let code = short_code.clone();
-                let size = file_size;
-                let started = std::time::Instant::now();
-                let handle = tokio::spawn(async move { lane_io_for(lane, &code, size, "").await });
-                lane_premint.insert(api_id, (started, handle));
             }
+            if !lane_premint.is_empty() {
+                let settle = *settle_until
+                    .get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_millis(500));
+                if std::time::Instant::now() >= settle {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= ready_deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
@@ -4627,178 +4550,6 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         );
     }
 
-    // Prefer the id an earlier request PROVED works, and take it EXACTLY as cached.
-    //
-    // This used to run only when the payload carried an id (`!file_id.is_empty()`).
-    // Stream URLs built by this addon carry only the short_code, so the condition
-    // was false for every real Play and each Range request resolved again ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
-    // player then re-asks on every seek, so a single playback fired a resolve per
-    // range. That is what the user saw as "while playing it keeps requesting a new
-    // file_id", and against a busy origin (HTTP 503 on `/resolve-file`) it is what
-    // stretched the first byte to 11.7 s.
-    //
-    // A cached id is used whether or not it has been verified: it came from a
-    // successful resolve, and the FILE_REFERENCE_EXPIRED path below re-resolves
-    // exactly once when Telegram disagrees. 6 h is shorter than the 2 h cache TTL
-    // only for the *verified* preference; an unverified hit is still better than a
-    // network round-trip.
-    let eff_bot = if bot_id.is_empty() { get_bot_id() } else { bot_id.clone() };
-    if !short_code.is_empty() && !eff_bot.is_empty() {
-        if let Some(entry) = resolve_shortcode_cached(&short_code, &eff_bot) {
-            let cached_id = {
-                let a = jstr(&entry, "file_id_mt");
-                if a.is_empty() { jstr(&entry, "file_id") } else { a }
-            };
-            // A Bot API file_id is minted FOR ONE BOT: another bot cannot download
-            // with it (and the reference inside it is not interchangeable either).
-            // The cache is already keyed `short_code:bot_id`, and this second check
-            // rejects an entry that names a different bot than the one we are about
-            // to use ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â belt and braces, because using a foreign id can only fail
-            // later (FILE_REFERENCE_EXPIRED) after a wasted round-trip.
-            let entry_bot = jstr(&entry, "bot_id");
-            let same_bot = entry_bot.is_empty() || entry_bot == eff_bot;
-            // The anchor is stored with the row, so a cached id keeps its source.
-            src_anchor = src_anchor_of(&entry);
-            let verified = entry.get("verified_at").and_then(|v| v.as_i64()).unwrap_or(0);
-            let resolved = entry.get("resolved_at").and_then(|v| v.as_i64()).unwrap_or(0);
-            // A `file_reference` lives ~1 h, so an id is trusted only while it is
-            // younger than that ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â measured, not guessed:
-            //   ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ the reference inside a 2 h-cached id was ALWAYS dead, so every
-            //     Eclipse track logged `FILE_REFERENCE_EXPIRED` on its first byte
-            //     and then re-resolved;
-            //   ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ the browser's `<audio>` gives the response ~20 s before it fires
-            //     `error` ("Playback error - stream unavailable"), and the forced
-            //     re-resolve can take longer than that.
-            // An id that was never PROVEN by a real fetch (`verified_at == 0`) is
-            // therefore only trusted while it is minutes old; anything older ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â or
-            // any entry saved by an older build, which has neither stamp ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â is
-            // refreshed BEFORE the first byte instead of after a failed one.
-            // Two windows, not one 3000 s window: a Telegram `file_reference`
-            // dies well inside an hour, so a 50-minute "fresh enough" test let a
-            // dead reference start a Play and answer 400 on the first chunk ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
-            // measured on the phone (`F2tdzm`, `pVid3z`, `q8RbRv`). A PROVEN id
-            // gets 20 minutes; one that was never fetched yet (prewarm output)
-            // gets 10, because nobody has checked it.
-            let stamped = if verified > 0 { verified } else { resolved };
-            // An id stamped by a PREVIOUS process is dead no matter how young it
-            // looks: a `file_reference` is bound to the session that minted it, and
-            // a restart opens a new one. MEASURED 2026-11-07 after the fix above:
-            // the only remaining `FILE_REFERENCE_EXPIRED` in the log was `ONtzzQ`,
-            // a bare `range:""` request fired immediately after
-            // `telegram session resumed`. 18 bodies served, that one failure.
-            let from_this_process = stamped >= boot_at()
-                || crate::session::session_is_continuous(if entry_bot.is_empty() {
-                    &eff_bot
-                } else {
-                    &entry_bot
-                });
-            // MEASURED 2026-11-07 on the production build, from the live log: 7 of
-            // 7 Eclipse plays started from an UNVERIFIED cached id and every one of
-            // them died with `FILE_REFERENCE_EXPIRED (400)` before the first byte,
-            // then recovered on a forced re-resolve ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and the client had already
-            // moved to the next song by then. That failure IS the "it skips the
-            // song" symptom, so the 600 s trust window for an unverified id was
-            // 600 s too generous: a `file_reference` is minted per send and is
-            // dead long before the resolve answer is 10 minutes old.
-            //
-            // An unverified id is therefore NEVER fresh enough. It is dropped here
-            // and the normal resolve mints a live reference: one origin call
-            // (~0.4 s measured) instead of a guaranteed 400 plus a recovery the
-            // player does not wait for. A PROVEN id (verified_at > 0) keeps its
-            // 20-minute window ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â those are the ones that actually stream.
-            // 60 s, not 0, for an UNVERIFIED id.
-            //
-            // MEASURED 2026-11-09, local log with a real player (BitChord walking
-            // a 60 MB FLAC in ranges): `window = 0` means every request throws the
-            // cached id away and asks the origin for a new one ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and the origin
-            // mints a NEW `file_reference` each time, which invalidates the one the
-            // body currently streaming is still using. The result is a body that
-            // dies at 64 KBÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“1 MB on its next window:
-            //
-            //   cached file_id refused as stale {resolved_age_s:73, verified_age_s:-1}
-            //   download served by bot            ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦ only the prime arrived
-            //   download attempt failed           FILE_REFERENCE_EXPIRED (400)
-            //
-            // and the client sits on "upgrading quality" forever because the
-            // buffer it is filling keeps being thrown away.
-            //
-            // The 0 came from a real measurement too (2026-11-07: 7 of 7 plays
-            // began with an unverified id and died before the first byte) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â but
-            // that was a TEN-MINUTE-old id. 60 s covers a normal playback burst
-            // (one resolve per minute per track instead of one per range) while
-            // still refusing anything old enough to be dead on arrival. A genuinely
-            // dead id costs one attempt and the existing ladder re-resolves.
-            let window = if verified > 0 { 1200 } else { 60 };
-            let fresh_enough =
-                stamped > 0 && from_this_process && now() - stamped < window;
-            if !cached_id.is_empty() && !(fresh_enough && same_bot) {
-                // Drop it, or the resolve below hands the same dead reference
-                // straight back and the Play fails on the first byte.
-                invalidate_resolve_cache(&short_code, &eff_bot);
-                log(
-                    "cached file_id refused as stale - refreshing before the first byte",
-                    &serde_json::json!({
-                        "short_code": short_code,
-                        "verified_age_s": if verified > 0 { now() - verified } else { -1 },
-                        "resolved_age_s": if resolved > 0 { now() - resolved } else { -1 },
-                    }),
-                );
-                // THE ID IN HAND IS THAT SAME STALE ONE ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â let go of it.
-                //
-                // This route arrives holding a `file_id` from the caller's payload,
-                // and that payload was built from the very cache entry just judged
-                // stale. Dropping the cache but keeping the id used it anyway, so
-                // nearly every track opened with
-                //
-                //   cached file_id refused as stale {resolved_age_s:569}
-                //   download attempt failed {attempt:1, FILE_REFERENCE_EXPIRED (400)}
-                //
-                // and only played once the ladder had re-resolved. Clearing it makes
-                // the ordinary cold start mint a live reference up front instead of
-                // spending the first attempt discovering a dead one. Only when a
-                // short code is in hand: without one there is nothing to resolve and
-                // the payload's id is all we have.
-                if !short_code.is_empty() {
-                    file_id.clear();
-                    file_size = 0;
-                }
-            }
-            if !cached_id.is_empty() && fresh_enough && same_bot {
-                if cached_id != file_id {
-                    log(
-                        "download using the cached file_id (no re-resolve)",
-                        &serde_json::json!({"short_code": short_code, "verified": verified > 0}),
-                    );
-                }
-                file_id = cached_id;
-                bot_id = eff_bot.clone();
-                let fs = entry.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
-                if file_size == 0 && fs > 0 {
-                    file_size = fs;
-                }
-                if file_name.is_empty() {
-                    let t = jstr(&entry, "title");
-                    file_name = if t.is_empty() { jstr(&entry, "file_name") } else { t };
-                }
-                if file_mime.is_empty() {
-                    let m = jstr(&entry, "mime");
-                    file_mime = if m.is_empty() { jstr(&entry, "file_type") } else { m };
-                }
-            }
-        }
-    }
-
-    /* ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ per-client abuse limits ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ */
-    // Checked HERE, not at request entry: by now the short code (or the minted
-    // file_id) is known, so a seek, a segmented download and a preload of the SAME
-    // file fold onto one slot instead of spending the client's whole budget. That
-    // is what keeps a 16-connection download manager and a scrub bar from ever
-    // looking like a scraper ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see `ratelimit.rs`.
-    //
-    // The guard MUST travel with the response body (it is moved into the streaming
-    // task far below). Released when this function returns, it would cap *requests*
-    // rather than live streams: the player's next Range request would be refused
-    // while the first is still being served.
     let mut limit_guard: Option<crate::ratelimit::Guard> = None;
     if let Some(limit_key) = crate::ratelimit::client_key(ctx) {
         let limit_code = if short_code.is_empty() {
@@ -5007,15 +4758,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // `pool_ready()`, not `get_bot_pool()`: the pool listing includes bots that
     // have never logged in on this instance, and those must not become download
     // candidates (see `session::pool_ready`).
-    let pool_bot_ids: Vec<String> = if !bot_bound {
-        crate::session::pool_ready().iter().filter_map(|b| {
-            let id = jstr(b, "bot_id");
-            if id.is_empty() { None } else { Some(id) }
-        }).collect()
-    } else {
-        Vec::new()
-    };
-    let (chosen_bot, candidates) = plan_download_candidates(
+    let pool_bot_ids: Vec<String> = crate::session::pool_ready().iter().filter_map(|b| {
+        let id = jstr(b, "bot_id");
+        if id.is_empty() { None } else { Some(id) }
+    }).collect();
+    let (chosen_bot, mut candidates) = plan_download_candidates(
         &bot_id,
         &short_code,
         &active_bot,
@@ -5023,173 +4770,70 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         &pool_bot_ids,
         &usable,
     );
+    // A short_code target is rebuilt from a fresh message read, never from the
+    // payload's old file_id. A stale bot_id is therefore only a preference and
+    // must not block falling back to the healthy pool.
+    if !short_code.is_empty() {
+        for id in &pool_bot_ids {
+            if !id.is_empty() && !candidates.contains(id) && usable(id) {
+                candidates.push(id.clone());
+            }
+        }
+    }
     bot_id = chosen_bot;
 
     let mut resolve_busy: Option<i64> = None;
-    // The origin's own verdict when it refuses the BOT (not the file). Carried out
-    // of the resolve block because the empty-`file_id` answer below has to say
-    // "this bot is dead" instead of "the origin is busy".
-    let mut resolve_bot_dead: Option<String> = None;
-    if file_id.is_empty() && !short_code.is_empty() {
-        // SERVING A PLAYER IS WORTH WAITING FOR.
-        //
-        // A player does not retry a 503 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it shows "stream error" and stops. So a
-        // RETRYABLE condition is waited out here, inside a bounded budget, instead
-        // of being handed to the caller as a hard error:
-        //   * the origin-down gate (one transient timeout used to break every Play
-        //     for the next 45 s), cleared so this probe is not fast-failed by it;
-        //   * a busy relay's `retry_after` (the origin is working on exactly this
-        //     code and will answer).
-        // A dead bot and a genuine "not found" still stop immediately.
-        // Budget measured from REQUEST start and never past the pre-flight hard cap.
-        // The walkthrough measured a 51.87 s answer because the window used to start
-        // after the resolve AND a transparent retry restarted the whole handler.
-        let hard = started + std::time::Duration::from_secs(preflight_hard_cap_secs());
-        let patient_until = (std::time::Instant::now()
-            + std::time::Duration::from_secs(PREFLIGHT_PATIENT_SECS))
-        .min(hard);
-        let resolved = loop {
-            crate::httpc::wp_clear_origin_down();
-            // BOUND each attempt by what is left of the budget. One cold resolve can
-            // take 13 s, and an unbounded attempt would spend the whole wait on a
-            // single call and never get its retry (measured 2026-11-29: the patient
-            // loop logged one wait, then the request still ended 503 although the
-            // next attempt - a second later, outside the budget - served instantly).
-            let remaining = patient_until.saturating_duration_since(std::time::Instant::now());
-            let attempt = match tokio::time::timeout(
-                remaining.max(std::time::Duration::from_secs(1)),
-                resolve_shortcode_concurrent(&short_code, &candidates),
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    log(
-                        "resolve exhausted the patience budget - answering busy",
-                        &serde_json::json!({
-                            "short_code": short_code,
-                            "bot_id": bot_id,
-                            "budget_s": PREFLIGHT_PATIENT_SECS,
-                        }),
-                    );
-                    break Value::Null;
+    let resolve_bot_dead: Option<String> = None;
+    if !short_code.is_empty() {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(preflight_hard_cap_secs());
+        match first_lane_winner(&mut lane_premint, deadline).await {
+            Some(io) => {
+                let target = io.target.read().await.clone();
+                let id = io.id.read().ok().map(|v| v.clone()).unwrap_or_default();
+                let msg_id = io.message_id.read().ok().map(|v| *v).unwrap_or(0);
+                let peer_id = io.peer_id.read().ok().map(|v| *v).unwrap_or(0);
+                bot_id = io.bot.clone();
+                file_id = id.clone();
+                file_size = target.size;
+                current_msg_id = msg_id;
+                current_peer_id = peer_id;
+                let row = resolve_shortcode_cached(&short_code, &bot_id).unwrap_or(Value::Null);
+                src_anchor = src_anchor_of(&row);
+                if file_name.is_empty() {
+                    let t = jstr(&row, "title");
+                    file_name = if t.is_empty() {
+                        jstr(&row, "file_name")
+                    } else {
+                        t
+                    };
                 }
-            };
-            let attempt_id = {
-                let a = jstr(&attempt, "file_id_mt");
-                if a.is_empty() { jstr(&attempt, "file_id") } else { a }
-            };
-            let attempt_msg = jstr(&attempt, "message");
-            let busy = resolve_busy_wait(&attempt);
-            // WAIT only when the origin said it is WORKING on this code (`retry_after`)
-            // or this attempt armed the origin gate (a timeout/reset). A plain "no id"
-            // with the origin answering ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â a 404 for a code that does not exist ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â is a
-            // verdict, not a delay: measured 2026-11-29, `short_code=r` span the whole
-            // 20 s budget and then got a transparent retry, doubling the wait for a
-            // code that will never resolve.
-            let gate_armed = crate::httpc::wp_origin_down_secs() > 0;
-            let retryable = attempt_id.is_empty()
-                && !crate::resolve::dead_bot_result(&attempt)
-                && !attempt_msg
-                    .to_ascii_lowercase()
-                    .contains("not found for this request")
-                && (busy.is_some() || gate_armed);
-            if !retryable {
-                break attempt;
+                if file_mime.is_empty() {
+                    let m = jstr(&row, "mime");
+                    file_mime = if m.is_empty() {
+                        jstr(&row, "file_type")
+                    } else {
+                        m
+                    };
+                }
+                message_target = Some(MessageDownloadTarget {
+                    target,
+                    file_id: id,
+                    message_id: msg_id,
+                    peer_id,
+                    row,
+                });
+                winner_lane = Some(io);
             }
-            let now = std::time::Instant::now();
-            if now >= patient_until {
-                break attempt;
-            }
-            let remaining = patient_until
-                .saturating_duration_since(now)
-                .as_secs()
-                .max(1);
-            let wait = busy.unwrap_or(2).clamp(1, remaining as i64);
-            log(
-                "resolve waiting instead of failing a player",
-                &serde_json::json!({
-                    "short_code": short_code,
-                    "bot_id": bot_id,
-                    "retry_after": busy,
-                    "origin_down_secs": crate::httpc::wp_origin_down_secs(),
-                    "wait_s": wait,
-                }),
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
-        };
-        let candidate_id = {
-            let a = jstr(&resolved, "file_id_mt");
-            if a.is_empty() { jstr(&resolved, "file_id") } else { a }
-        };
-        // `use_message_id` = the origin answered `fresh=1` by naming a message to
-        // read instead of spending a relay send. Carried out of this block because
-        // the byte path is what turns it into a target.
-        if jnum(&resolved, "use_message_id") == 1 {
-            read_only_msg = jnum(&resolved, "src_message_id");
-            read_only_peer = jnum(&resolved, "src_peer_id") as i64;
-        }
-        let message = jstr(&resolved, "message");
-        if candidate_id.is_empty() {
-            if crate::resolve::dead_bot_result(&resolved) {
-                // Permanent, and it is the origin's sentence, not ours: "origin
-                // busy + Retry-After: 5" sent players into a retry loop against a
-                // bot that had been deleted at Telegram (2026-11-20).
-                let why = if message.trim().is_empty() {
-                    "This bot token is dead. Remove it and add a working bot token.".to_string()
-                } else {
-                    message.clone()
-                };
+            None => {
+                resolve_busy = Some(5);
                 log(
-                    "download refused - the origin says this bot is dead",
-                    &serde_json::json!({"short_code": short_code, "bot_id": bot_id, "reason": why}),
-                );
-                resolve_bot_dead = Some(why);
-            } else if message.to_ascii_lowercase().contains("not found for this request") {
-                log(
-                    "download refused - WordPress does not have this short_code",
-                    &serde_json::json!({"short_code": short_code}),
-                );
-                return json_response(
-                    404,
+                    "download has no lane winner - answering busy",
                     &serde_json::json!({
-                        "ok": 0,
-                        "message": message,
                         "short_code": short_code,
                         "bot_id": bot_id,
-                        "retried_bots": candidates.len(),
                     }),
                 );
-            } else {
-                resolve_busy = resolve_busy_wait(&resolved);
-            }
-        }
-        if !candidate_id.is_empty() {
-            file_id = candidate_id;
-            src_anchor = src_anchor_of(&resolved);            let rs = jnum(&resolved, "file_size");
-            if rs > 0 {
-                file_size = rs;
-            }
-            let name = {
-                let t = jstr(&resolved, "title");
-                if t.is_empty() { jstr(&resolved, "file_name") } else { t }
-            };
-            if !name.is_empty() {
-                file_name = name;
-            }
-            let mime = {
-                let m = jstr(&resolved, "mime");
-                if m.is_empty() {
-                    let ft = jstr(&resolved, "file_type");
-                    if ft.is_empty() { file_mime.clone() } else { ft }
-                } else {
-                    m
-                }
-            };
-            file_mime = guess_video_mime(&file_name, &mime);
-            let rb = jstr(&resolved, "bot_id");
-            if !rb.is_empty() {
-                bot_id = rb;
             }
         }
     }
@@ -5358,12 +5002,15 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
 
     /* ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ pick a bot ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ */
     let mut boot_err: Option<String> = None;
-    let mut entry = None;
+    let mut entry = winner_lane.as_ref().map(|io| io.entry.clone());
     let mut tried: Vec<String> = Vec::new();
     for candidate in std::iter::once(bot_id.clone())
         .chain(std::iter::once(active_bot.clone()))
         .chain(candidates.iter().cloned())
     {
+        if entry.is_some() {
+            break;
+        }
         // The SAME predicate the candidate planner used, so planning and booting
         // cannot disagree: `has_local_session` alone would skip an env-supplied bot
         // on an instance that has not logged it in yet, so accept it and pass its
@@ -5471,7 +5118,6 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             "src_peer": src_anchor.0,
             "src_msg": src_anchor.1,
             "src_age_s": if src_anchor.2 > 0 { now().saturating_sub(src_anchor.2 as i64) } else { -1 },
-            "src_bot": src_anchor.3,
         }),
     );
 
@@ -5514,44 +5160,29 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // costs at most one discarded chunk instead of a 220k-step walk.
     let aligned = (start / crate::telegram::MB) * crate::telegram::MB;
 
-    let mut target: DocTarget = if file_id.is_empty() && read_only_msg > 0 {
-        // The origin named a message instead of sending: read it and stream from
-        // the document it returns. Costs one `messages.getMessages`, no relay.
-        match crate::mint::read_target(&bot_id, &short_code, read_only_msg as i32, read_only_peer).await {
-            Some(t) => {
-                log(
-                    "download target built from the origin's message id",
-                    &serde_json::json!({"short_code": short_code, "bot_id": bot_id, "msg_id": read_only_msg}),
-                );
-                t
-            }
-            None => {
-                record_refusal(
-                    ctx, started, 503, "MESSAGE_UNREADABLE",
-                    "The origin named a message this bot can no longer read.",
-                    &short_code,
-                    serde_json::json!({"msg_id": read_only_msg, "bot_id": bot_id}),
-                );
-                return json_response(
-                    503,
-                    &serde_json::json!({
-                        "ok": 0,
-                        "message": "The origin named a message this bot can no longer read.",
-                        "short_code": short_code,
-                    }),
-                );
-            }
-        }
+    let mut target: DocTarget = if let Some(mt) = message_target.take() {
+        file_id = mt.file_id;
+        file_size = mt.target.size;
+        current_msg_id = mt.message_id;
+        current_peer_id = mt.peer_id;
+        mt.target
     } else {
+        // Direct file_id-only download (no short_code): there is no resolve-file
+        // request to make, so the caller's id remains the target.
         match prepare_file_target(&file_id, file_size) {
-        Ok(t) => t,
-        Err(e) => {
-            record_refusal(
-                ctx, started, 500, "BAD_FILE_ID", &e, &short_code,
-                serde_json::json!({"file_id_len": file_id.len(), "file_size": file_size, "bot_id": bot_id}),
-            );
-            return json_response(500, &serde_json::json!({"ok": 0, "message": e}));
-        }
+            Ok(t) => t,
+            Err(e) => {
+                record_refusal(
+                    ctx,
+                    started,
+                    500,
+                    "BAD_FILE_ID",
+                    &e,
+                    &short_code,
+                    serde_json::json!({"file_id_len": file_id.len(), "file_size": file_size, "bot_id": bot_id}),
+                );
+                return json_response(500, &serde_json::json!({"ok": 0, "message": e}));
+            }
         }
     };
 
@@ -5824,175 +5455,100 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 }
                 let file_ref = e.file_reference;
                 last_err = Some(e);
-                if file_ref && !short_code.is_empty() {
-                    invalidate_resolve_cache(&short_code, &bot_id);
+if file_ref && !short_code.is_empty() {
                     log(
-                        "file reference expired, refreshing the id this request holds",
-                        &serde_json::json!({"short_code": short_code, "attempt": attempt}),
+                        "file reference expired - reading the current message first",
+                        &serde_json::json!({
+                            "short_code": short_code,
+                            "bot_id": bot_id,
+                            "message_id": current_msg_id,
+                        }),
                     );
-                    // CHANGE 1+2: the local re-send of `file_id` is the LAST rung
-                    // inside this call ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the origin's `fresh=1` mint runs first, and
-                    // its `force=1&nocache=1` re-mint only when neither produced an id.
-                    let Some(mut fresh) = resolve_bounded(
-                        resolve_shortcode_fresh_from(&short_code, &bot_id, Some(file_id.as_str())),
+                    match refresh_download_target(
                         &short_code,
+                        &bot_id,
+                        file_size,
+                        &file_id,
+                        current_msg_id,
+                        current_peer_id,
                     )
                     .await
-                    else {
-                        // The origin did not answer inside the budget: a retryable
-                        // 503 now beats a first byte half a minute from now.
-                        origin_busy = origin_busy.max(PREFLIGHT_RESOLVE_SECS as i64);
-                        break;
-                    };
-                    let mut new_id = id_of(&fresh);
-                    // Keep any `retry_after` seen along the way: the FORCED resolve
-                    // is the one that answers "busy" and carries it, and the plain
-                    // fallback below overwrites `fresh` with a 200 that has none.
-                    let mut retry_after = jnum(&fresh, "retry_after");
-                    // The FORCED resolve can fail upstream while the plain one still
-                    // works. Measured on the phone: every
-                    // `resolve-file?ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦&force=1&nocache=1` answered **HTTP 503** while
-                    // `/api/resolve-shortcode` for the same short_code returned a
-                    // valid file_id, so all four attempts re-tried the same expired
-                    // reference and playback died with
-                    // `410 FILE_REFERENCE_EXPIRED`. A stale reference must never be
-                    // retried while a working resolve exists.
-                    if new_id.is_empty() || new_id == file_id {
-                        log(
-                            "forced resolve gave no new id - falling back to the plain resolve",
-                            &serde_json::json!({"short_code": short_code, "bot_id": bot_id}),
-                        );
-                        if let Some(v) =
-                            resolve_bounded(resolve_shortcode(&short_code, &bot_id, false), &short_code)
-                                .await
-                        {
-                            fresh = v;
-                            new_id = id_of(&fresh);
-                            retry_after = retry_after.max(jnum(&fresh, "retry_after"));
+                    {
+                        Ok(mt) => {
+                            file_id = mt.file_id;
+                            file_size = mt.target.size;
+                            target = mt.target;
+                            current_msg_id = mt.message_id;
+                            current_peer_id = mt.peer_id;
+                            preflight_deadline = (std::time::Instant::now()
+                                + std::time::Duration::from_secs(preflight_budget_secs()))
+                                .min(hard_deadline);
+                            continue;
                         }
+                        Err(why) => log(
+                            "current message refresh failed - trying alternate bots",
+                            &serde_json::json!({
+                                "short_code": short_code,
+                                "bot_id": bot_id,
+                                "reason": why,
+                            }),
+                        ),
                     }
-                    // Last resort: the payload may name a bot whose session no longer
-                    // exists (a reinstall wipes it). The ACTIVE bot can still resolve.
-                    if new_id.is_empty() || new_id == file_id {
-                        let active = get_bot_id();
-                        if !active.is_empty() && active != bot_id {
-                            log(
-                                "resolve still stale - trying the active bot",
-                                &serde_json::json!({"short_code": short_code, "active_bot_id": active}),
-                            );
-                            if let Some(v) =
-                                resolve_bounded(resolve_shortcode(&short_code, &active, false), &short_code)
-                                    .await
-                            {
-                                fresh = v;
-                                new_id = id_of(&fresh);
-                                retry_after = retry_after.max(jnum(&fresh, "retry_after"));
-                            }
-                        }
-                    }
-                    if !new_id.is_empty() && new_id != file_id {
-                        file_id = new_id;
-                        let fs = jnum(&fresh, "file_size");
-                        if fs > 0 {
-                            file_size = fs;
-                        }
-                        match prepare_file_target(&file_id, file_size) {
-                            Ok(t) => target = t,
-                            Err(err) => {
-                                record_refusal(
-                                    ctx, started, 500, "BAD_FILE_ID_AFTER_RESOLVE", &err, &short_code,
-                                    serde_json::json!({"file_size": file_size, "bot_id": bot_id, "attempt": attempt}),
-                                );
-                                return json_response(500, &serde_json::json!({"ok": 0, "message": err}));
-                            }
-                        }
-                        let fb = jstr(&fresh, "bot_id");
-                        if !fb.is_empty() && fb != bot_id && has_local_session(&fb) {
-                            bot_id = fb;
-                            if let Ok(e) = state.telegram.boot(&bot_id, None).await {
-                                client = e.pick_slot().0;
-                            }
-                        }
-                        // Progress: give the retry that uses this new reference
-                        // its own window (bounded by the hard cap).
-                        preflight_deadline = (std::time::Instant::now()
-                            + std::time::Duration::from_secs(preflight_budget_secs()))
-                            .min(hard_deadline);
-                        continue;
-                    }
-                    // Same id back: walk the pool for a bot whose reference is valid.
                     let mut switched = false;
                     for alt_bot in candidates.clone() {
                         if alt_bot.is_empty() || alt_bot == bot_id || !has_local_session(&alt_bot) {
                             continue;
                         }
-                        let alt = resolve_shortcode(&short_code, &alt_bot, true).await;
-                        let alt_id = {
-                            let a = jstr(&alt, "file_id_mt");
-                            if a.is_empty() { jstr(&alt, "file_id") } else { a }
-                        };
-                        if alt_id.is_empty() || alt_id == file_id {
-                            continue;
+                        match resolve_download_target(
+                            &short_code,
+                            &alt_bot,
+                            file_size,
+                            Some(&file_id),
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(mt) => {
+                                let Ok(alt_entry) = state.telegram.boot(&alt_bot, None).await else {
+                                    continue;
+                                };
+                                bot_id = alt_bot.clone();
+                                file_id = mt.file_id;
+                                file_size = mt.target.size;
+                                target = mt.target;
+                                current_msg_id = mt.message_id;
+                                current_peer_id = mt.peer_id;
+                                entry = alt_entry;
+                                client = entry.pick_slot().0;
+                                log(
+                                    "file reference expired, switched to an alternate bot via message read",
+                                    &serde_json::json!({
+                                        "short_code": short_code,
+                                        "alt_bot_id": alt_bot,
+                                        "message_id": current_msg_id,
+                                    }),
+                                );
+                                switched = true;
+                                break;
+                            }
+                            Err(why) => log(
+                                "alternate bot could not produce a message-first target",
+                                &serde_json::json!({
+                                    "short_code": short_code,
+                                    "alt_bot_id": alt_bot,
+                                    "reason": why,
+                                }),
+                            ),
                         }
-                        let Ok(alt_entry) = state.telegram.boot(&alt_bot, None).await else {
-                            continue;
-                        };
-                        bot_id = alt_bot.clone();
-                        file_id = alt_id;
-                        let fs = jnum(&alt, "file_size");
-                        if fs > 0 {
-                            file_size = fs;
-                        }
-                        if let Ok(t) = prepare_file_target(&file_id, file_size) {
-                            target = t;
-                        }
-                        client = alt_entry.pick_slot().0;
-                        log(
-                            "file reference expired, trying alternate bot from pool",
-                            &serde_json::json!({"short_code": short_code, "alt_bot_id": alt_bot}),
-                        );
-                        switched = true;
-                        break;
                     }
-                    let _ = switched;
-                    // The plugin refuses a refresh with
-                    // `503 {"ok":0,"message":"Server busy resolving file, please
-                    // retry shortly.","retry_after":5}` when its relay is busy.
-                    // Four attempts fired back-to-back all land inside that same
-                    // window (measured: 4 ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â 503 in ~20 s, then
-                    // `410 FILE_REFERENCE_EXPIRED`), so the wait it asks for is
-                    // the difference between "plays" and "this title is broken".
-                    if attempt < max_attempts {
-                        // http_json() drops the body of a non-2xx, so the plugin's
-                        // own `retry_after` (5 s) is usually lost ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â fall back to a
-                        // short linear backoff. Without it the four attempts run
-                        // back-to-back (~2 s apart, measured) inside one "Server
-                        // busy resolving file" window and the stream dies with 410.
-                        let secs = if retry_after > 0 {
-                            retry_after.clamp(1, 10)
-                        } else {
-                            (attempt as u64).clamp(1, 4)
-                        };
-                        // ANSWER THE RETRY, DO NOT SLEEP THROUGH IT.
-                        //
-                        // The plugin has just said "busy, retry shortly" and named
-                        // the wait. Sleeping here spends a first byte the player
-                        // has already given up on: MEASURED 2026-11-09 on
-                        // `R1kYa6` (TUIDE ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· SUN KISS), two ranges answered 503
-                        // after **36 s** and **24 s** with `retry_after:5` in the
-                        // answer we eventually sent. A player retries on that
-                        // header in five seconds; waiting thirty-five to say it is
-                        // the worst of both. MadelineProto does the same thing with
-                        // `FloodWaitError` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the wait is the caller's, not the
-                        // transport's.
-                        origin_busy = origin_busy.max(secs as i64);
-                        log(
-                            "resolve busy upstream - answering a retryable 503 instead of waiting",
-                            &serde_json::json!({"short_code": short_code, "retry_after": secs, "attempt": attempt}),
-                        );
-                        break;
+                    if switched {
+                        preflight_deadline = (std::time::Instant::now()
+                            + std::time::Duration::from_secs(preflight_budget_secs()))
+                            .min(hard_deadline);
+                        continue;
                     }
-                    continue;
+                    origin_busy = origin_busy.max(3);
+                    break;
                 }
                 // Not a reference error: a TRANSPORT reset. grammers reports it
                 // as `request error: read 0 bytes` / `reset by peer` /
@@ -6356,11 +5912,6 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let bot_for_task = bot_id.clone();
     let file_size_for_task = file_size;
     let persist_id = file_id.clone();
-    // HAND THE PRE-FLIGHT ID TO THE LANES (2026-11-30): the first lane otherwise
-    // re-mints what the pre-flight just obtained, which is the second ~13.5 s.
-    if !persist_id.is_empty() {
-        crate::mint::remember(&short_code, &bot_for_task, &persist_id);
-    }
     // `?lane=<api_id>` pins this response to ONE lane.
     //
     // It exists so one lane can be measured inside a multi-lane process ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the
@@ -6517,9 +6068,6 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // so it stays single-lane by construction.
         let body_lanes: std::sync::Arc<std::sync::RwLock<Vec<std::sync::Arc<LaneIo>>>> =
             std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
-        let primary_api_id = crate::lanes::registry()
-            .map(|r| r.default_lane().api_id)
-            .unwrap_or(0);
         if !short_code_for_task.is_empty() {
             if let Some(reg) = crate::lanes::registry() {
                 let selected: Vec<std::sync::Arc<crate::lanes::Lane>> = match pinned_lane {
@@ -6533,13 +6081,12 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     None => reg
                         .lanes()
                         .into_iter()
-                        .filter(|l| l.usable() || l.api_id == primary_api_id)
+                        .filter(|l| l.usable())
                         .collect(),
                 };
                 let wanted = selected.len();
                 // The id this body already holds: each new lane re-sends it
                 // locally, so its reference is minted by its OWN session.
-                let held_id = persist_id.clone();
                 // BOUNDED, PER LANE. A lane that cannot boot its bot or mint a
                 // reference must cost this body nothing: the primed head has
                 // already been sent, so a `join_all` that waits on one wedged
@@ -6554,33 +6101,28 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // time it spent serving the body's first byte.
                 let mut preminted: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
                     lane_premint.drain().collect();
-                let persist_id_for_lanes = persist_id.clone();
+                // The winner handle was consumed to start the body. Put that exact
+                // lane result back so the body uses it without resolving again.
+                if let Some(io) = winner_lane {
+                    let api_id = io.lane.api_id;
+                    preminted.insert(
+                        api_id,
+                        (
+                            std::time::Instant::now(),
+                            tokio::spawn(async move { Some(io) }),
+                        ),
+                    );
+                }
                 let futures = selected.into_iter().map(|lane| {
                     let pre = preminted.remove(&lane.api_id);
                     let code = short_code_for_task.clone();
-                    let held = held_id.clone();
-                    let bot = bot_for_task.clone();
-                    let entry = entry_for_task.clone();
-                    let target = target_for_task.clone();
-                    let persist_id_for_lanes = persist_id_for_lanes.clone();
                     async move {
                         // No timeout here: the body start waits only the short grace
                         // below, and a lane that finishes later joins the live set.
                         if let Some((_started, handle)) = pre {
                             return handle.await.unwrap_or(None);
                         }
-                        body_lane(
-                            lane,
-                            code,
-                            file_size_for_task,
-                            held,
-                            primary_api_id,
-                            bot,
-                            entry,
-                            target,
-                            persist_id_for_lanes,
-                        )
-                        .await
+                        lane_io_for(lane, &code, file_size_for_task).await
                     }
                 });
                 // START THE BODY ON THE FIRST LANES THAT MINT ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â do not wait for all.
@@ -6679,6 +6221,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 target_for_task.clone(),
                 bot_for_task.clone(),
                 persist_id.clone(),
+                current_msg_id,
+                current_peer_id,
             ));
             if let Ok(mut w) = body_lanes.write() {
                 w.push(io);
@@ -6875,44 +6419,34 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                             < LANE_REFRESH_MAX
                                         {
-                                            // FORCED: a refresh that reads the 10 s
-                                            // memo can hand back the reference
-                                            // that just died (see
-                                            // `resolve_shortcode_forced`).
-                                            // LOCAL first: the origin's mint
-                                            // sends from its own session, whose
-                                            // reference is dead for ours. The
-                                            // forced origin call stays as the
-                                            // fallback (`resolve_shortcode_forced`
-                                            // never reads the 10 s memo, which can
-                                            // hand back the reference that just
-                                            // died).
-                                            let held_now =
-                                                io.id.read().map(|g| g.clone()).unwrap_or_default();
-                                            let new_id = refresh_lane_id(
+                                            // Read the lane's current message first; only a failed/mismatched
+                                            // read asks resolve-file for fresh=1 and reads the new message.
+                                            let held_now = io.id.read().map(|g| g.clone()).unwrap_or_default();
+                                            let msg_now = io.message_id.read().map(|g| *g).unwrap_or(0);
+                                            let peer_now = io.peer_id.read().map(|g| *g).unwrap_or(0);
+                                            match refresh_download_target(
                                                 &code_for_refresh,
                                                 &io.bot,
+                                                size_for_refresh,
                                                 held_now.as_str(),
+                                                msg_now,
+                                                peer_now,
                                             )
-                                            .await;
-                                            if !new_id.is_empty() && new_id != held_now {
-                                                if let Ok(t) = crate::telegram::prepare_file_target(
-                                                    &new_id,
-                                                    size_for_refresh,
-                                                ) {
-                                                    *io.target.write().await = t;
+                                            .await
+                                            {
+                                                Ok(fresh) => {
+                                                    *io.target.write().await = fresh.target;
                                                     if let Ok(mut cur) = io.id.write() {
-                                                        *cur = new_id.clone();
+                                                        *cur = fresh.file_id.clone();
                                                     }
-                                                    io.generation.fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    remember_refreshed_id(
-                                                        &refreshed_ids,
-                                                        &io.bot,
-                                                        &new_id,
-                                                    );
+                                                    if let Ok(mut cur) = io.message_id.write() {
+                                                        *cur = fresh.message_id;
+                                                    }
+                                                    if let Ok(mut cur) = io.peer_id.write() {
+                                                        *cur = fresh.peer_id;
+                                                    }
+                                                    io.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    remember_refreshed_id(&refreshed_ids, &io.bot, &fresh.file_id);
                                                     io.refresh_ok();
                                                     refreshed_now = true;
                                                     log(
@@ -6921,22 +6455,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                             "short_code": code_for_refresh,
                                                             "pos": p,
                                                             "api_id": io.lane.api_id,
+                                                            "message_id": fresh.message_id,
                                                         }),
                                                     );
                                                 }
-                                            } else {
-                                                // Same id (the origin's stored row) or
-                                                // no id: the refresh bought nothing.
-                                                // Do NOT bump the generation and retry
-                                                // this part on the same lane.
-                                                io.refresh_failed(
-                                                    &io.bot,
-                                                    if new_id.is_empty() {
-                                                        "no_id"
-                                                    } else {
-                                                        "same_id"
-                                                    },
-                                                );
+                                                Err(why) => io.refresh_failed(&io.bot, why.as_str()),
                                             }
                                         }
                                         }
@@ -8358,6 +7881,103 @@ mod tests {
         let current = slot.lock().unwrap();
         assert_eq!(current.get("bot-a").map(String::as_str), Some("id-a-new"));
         assert_eq!(current.get("bot-b").map(String::as_str), Some("id-b"));
+    }
+
+    #[test]
+    fn fresh_resolve_keeps_metadata_but_never_the_old_file_id() {
+        let plain = serde_json::json!({
+            "ok": 1,
+            "short_code": "SC",
+            "title": "Title",
+            "file_name": "episode.mkv",
+            "mime": "video/x-matroska",
+            "file_type": "video",
+            "file_size": 12345,
+            "bot_id": "7",
+            "file_id_mt": "OLD",
+            "file_id": "OLD",
+            "file_id_tmp": "OLD-TMP",
+            "message": "not metadata",
+        });
+        let fresh = serde_json::json!({
+            "ok": 1,
+            "use_message_id": 1,
+            "src_message_id": 42,
+            "src_peer_id": 99,
+            "title": "",
+            "file_size": 0,
+            "file_id_mt": "NEW",
+        });
+        let merged = merge_fresh_resolve_metadata(&plain, &fresh);
+        assert_eq!(merged["short_code"], "SC");
+        assert_eq!(merged["title"], "Title");
+        assert_eq!(merged["file_name"], "episode.mkv");
+        assert_eq!(merged["mime"], "video/x-matroska");
+        assert_eq!(merged["file_type"], "video");
+        assert_eq!(merged["file_size"], 12345);
+        assert_eq!(merged["bot_id"], "7");
+        assert_eq!(merged["file_id_mt"], "NEW");
+        assert!(merged.get("file_id").is_none());
+        assert!(merged.get("file_id_tmp").is_none());
+        assert_eq!(merged["src_message_id"], 42);
+        assert!(merged.get("message").is_none());
+
+        let mut anchor_only = fresh;
+        anchor_only.as_object_mut().unwrap().remove("file_id_mt");
+        let merged = merge_fresh_resolve_metadata(&plain, &anchor_only);
+        assert!(merged.get("file_id").is_none());
+        assert!(merged.get("file_id_mt").is_none());
+        assert!(merged.get("file_id_tmp").is_none());
+        assert_eq!(merged["title"], "Title");
+    }
+
+    #[test]
+    fn message_anchor_requires_message_peer_and_bot_context() {
+        let src = serde_json::json!({
+            "src_message_id": 2515,
+            "src_peer_id": 8903291273i64,
+            "bot_id": "7",
+        });
+        assert_eq!(message_anchor(&src, "7"), Ok((2515, 8903291273)));
+        let numeric_owner = serde_json::json!({
+            "src_message_id": 2515,
+            "src_peer_id": 8903291273i64,
+            "bot_id": 7,
+        });
+        assert_eq!(message_anchor(&numeric_owner, "7"), Ok((2515, 8903291273)));
+
+        let fallback = serde_json::json!({
+            "message_id": "2515",
+            "peer_id": "8903291273",
+            "bot_id": "7",
+        });
+        assert_eq!(message_anchor(&fallback, "7"), Ok((2515, 8903291273)));
+
+        let wrong_bot = serde_json::json!({
+            "src_message_id": 2515,
+            "src_peer_id": 8903291273i64,
+            "bot_id": "8",
+        });
+        assert_eq!(message_anchor(&wrong_bot, "7"), Err("bot_mismatch"));
+        assert_eq!(
+            message_anchor(&serde_json::json!({"message_id": 2515, "bot_id": "7"}), "7"),
+            Err("no_peer_id")
+        );
+        let conflicting = serde_json::json!({
+            "src_message_id": 2515,
+            "src_peer_id": 1,
+            "message_id": 2516,
+            "peer_id": 1,
+        });
+        assert_eq!(message_anchor(&conflicting, "7"), Err("conflicting_message_id"));
+    }
+
+    #[test]
+    fn a_read_must_return_a_different_reference_before_it_skips_fresh() {
+        assert!(read_refreshed_reference("dead-id", "rebuilt-id"));
+        assert!(!read_refreshed_reference("dead-id", "dead-id"));
+        assert!(!read_refreshed_reference("dead-id", ""));
+        assert!(!read_refreshed_reference("", "rebuilt-id"));
     }
 
     #[test]

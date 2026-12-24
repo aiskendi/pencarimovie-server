@@ -1856,6 +1856,15 @@ fn restart_due(state: &Value, alive: bool) -> bool {
     st_bool(state, "enabled") && !alive
 }
 
+/// Status has two separate facts: whether the tunnel is ENABLED (persisted
+/// intent) and whether its connector is LIVE. Reporting the live state as
+/// `enabled` hid the Disable control while the supervisor kept reviving a dead
+/// connector from the enabled state on disk.
+fn tunnel_status_flags(state: &Value, alive: bool, url: &str) -> (bool, bool) {
+    let enabled = st_bool(state, "enabled");
+    (enabled, enabled && alive && !url.is_empty())
+}
+
 /// How long a just-started connector may answer `/ready` non-200 before that is a
 /// fault rather than startup.
 const SPAWN_GRACE_SECS: i64 = 90;
@@ -2045,6 +2054,11 @@ async fn supervise_once(server_port: u16) {
         return;
     }
     let state = load_state();
+    // No watchdog work at all while the tunnel is disabled. This is the single
+    // gate for the process checks and the forced unready replacement below.
+    if !st_bool(&state, "enabled") {
+        return;
+    }
     let pid = read_pid_at(&pid_path(), &state);
     let metrics = st_i64(&state, "metrics_port").max(0) as u16;
     let alive = pid_alive(pid, metrics).await;
@@ -2255,9 +2269,9 @@ pub async fn get_tunnel_status(server_port: u16) -> Value {
         }
     }
 
-    let enabled = alive && !url.is_empty();
+    let (enabled, live) = tunnel_status_flags(&state, alive, &url);
     let subdomain = get_device_id();
-    let public_domain_url = if enabled {
+    let public_domain_url = if live {
         format!("https://{}-tunnel.pencarimovie.com", subdomain)
     } else {
         String::new()
@@ -2267,7 +2281,7 @@ pub async fn get_tunnel_status(server_port: u16) -> Value {
     } else {
         url.clone()
     };
-    let manifest_url = if enabled {
+    let manifest_url = if live {
         format!("{}/manifest.json", active_url.trim_end_matches('/'))
     } else {
         String::new()
@@ -2281,7 +2295,7 @@ pub async fn get_tunnel_status(server_port: u16) -> Value {
         // The SANITIZED token (see above): re-reading the raw state here is what
         // kept a garbage token visible in the dashboard.
         "tunnel_token": tunnel_token,
-        "tunnel_url": if enabled { url } else { String::new() },
+        "tunnel_url": if live { url } else { String::new() },
         "public_url": public_domain_url,
         "manifest_url": manifest_url,
         "custom_domain": "",
@@ -2290,8 +2304,10 @@ pub async fn get_tunnel_status(server_port: u16) -> Value {
         "local_port": local_port,
         "metrics_port": metrics_port,
         "started_at": st_i64(&state, "started_at"),
-        "message": if enabled {
+        "message": if live {
             format!("Live on custom subdomain: {}", public_domain_url)
+        } else if enabled {
+            "Cloudflare tunnel is enabled but cloudflared is not running yet. Starting...".to_string()
         } else if alive {
             "cloudflared is running but the public URL is not ready yet.".to_string()
         } else {
@@ -3211,6 +3227,24 @@ mod tests {
         assert!(!restart_due(&json!({"enabled": true}), true));
         assert!(!restart_due(&json!({"enabled": false}), false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_enabled_intent_separately_from_a_dead_connector() {
+        let enabled = json!({"enabled": true});
+        assert_eq!(
+            tunnel_status_flags(&enabled, false, "https://a.trycloudflare.com"),
+            (true, false)
+        );
+        assert_eq!(tunnel_status_flags(&enabled, true, ""), (true, false));
+        assert_eq!(
+            tunnel_status_flags(&enabled, true, "https://a.trycloudflare.com"),
+            (true, true)
+        );
+        assert_eq!(
+            tunnel_status_flags(&json!({"enabled": false}), true, "https://a.trycloudflare.com"),
+            (false, false)
+        );
     }
 
     /// An unchanged URL is not "nothing to do": the registry entry itself can be

@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   var TAG = '[jellyfin-desktop-bridge]';
+  var STYLE_ID = 'pm-jf-native-video-style';
   if (typeof Document === 'undefined' || !Document.prototype) return;
   var nativeCreate = Document.prototype.createElement;
   if (nativeCreate.__pmJfDesktopBridge) return;
@@ -29,6 +30,33 @@
     }
   }
 
+  function showNativeVideo(active) {
+    var root = document.documentElement;
+    if (!root) return;
+    try {
+      if (window.api && window.api.player && window.api.player.setVideoOnlyMode) {
+        window.api.player.setVideoOnlyMode(!!active);
+      }
+    } catch (e) {
+      console.warn(TAG, 'setVideoOnlyMode failed', e);
+    }
+    if (active) {
+      if (!document.getElementById(STYLE_ID)) {
+        var style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent =
+          'html.pm-jf-native-video, html.pm-jf-native-video body, ' +
+          'html.pm-jf-native-video #app, html.pm-jf-native-video #app * ' +
+          '{ background: transparent !important; background-image: none !important; } ' +
+          'html.pm-jf-native-video #app { opacity: 0 !important; }';
+        (document.head || root).appendChild(style);
+      }
+      root.classList.add('pm-jf-native-video');
+    } else {
+      root.classList.remove('pm-jf-native-video');
+    }
+  }
+
   function hook(video) {
     if (video.__pmJfDesktopBridge || !hasNativeMpv()) return;
     var api = window.api.player;
@@ -49,6 +77,7 @@
     function setError(message) {
       err = { code: 2, message: String(message || 'Playback failed') };
       ready = 0;
+      showNativeVideo(false);
       fire(video, 'error');
     }
 
@@ -61,6 +90,7 @@
       cur = 0;
       dur = 0;
       src = '';
+      showNativeVideo(false);
       try { api.stop(); } catch (e) {}
     }
 
@@ -84,6 +114,7 @@
       cur = start;
       dur = 0;
       err = null;
+      showNativeVideo(true);
       try {
         api.load(
           input,
@@ -150,6 +181,7 @@
       ended = true;
       paused = true;
       ready = 0;
+      showNativeVideo(false);
       fire(video, 'ended');
     });
     connect(api, 'error', function (message) { setError(message); });

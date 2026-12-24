@@ -2384,26 +2384,46 @@ pub async fn reprovision_missing_lanes() {
         return;
     };
     let default = reg.default_lane();
-    for lane in reg.lanes().into_iter().skip(1) {
-        if std::sync::Arc::ptr_eq(&lane, &default) {
-            continue;
-        }
+    for lane in reg.lanes() {
         if !matches!(lane.state(), "no_session" | "no_bot") {
             continue;
         }
         if lane_heal_wait(lane.api_id).is_err() {
             continue;
         }
+        let is_default = std::sync::Arc::ptr_eq(&lane, &default);
         tokio::spawn(async move {
-            match provision_lane(&lane).await {
-                Ok(res) => log(
-                    "lane watchdog provisioned a bot",
-                    &serde_json::json!({
-                        "api_id": lane.api_id,
-                        "bot_id": res.bot_id,
-                        "username": res.bot_username,
-                    }),
-                ),
+            let result = if is_default {
+                auto_provision_guest(&lane.pool)
+                    .await
+                    .map_err(|e| e.error.unwrap_or_else(|| "auto provision failed".to_string()))
+            } else {
+                provision_lane(&lane).await
+            };
+            match result {
+                Ok(res) => {
+                    if is_default && !res.bot_id.trim().is_empty() {
+                        let id = res.bot_id.trim().to_string();
+                        lane.set_bot_id(&id);
+                        crate::lanes::set_lane_bot_identity(
+                            lane.api_id,
+                            &id,
+                            &res.bot_username,
+                            &res.bot_name,
+                        );
+                        if let Some(reg) = crate::lanes::registry() {
+                            reg.register_bot(&id, &lane);
+                        }
+                    }
+                    log(
+                        "lane watchdog provisioned a bot",
+                        &serde_json::json!({
+                            "api_id": lane.api_id,
+                            "bot_id": res.bot_id,
+                            "username": res.bot_username,
+                        }),
+                    );
+                }
                 Err(e) => log(
                     "lane watchdog provision failed",
                     &serde_json::json!({"api_id": lane.api_id, "error": e}),

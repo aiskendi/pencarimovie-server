@@ -17,6 +17,7 @@ base64 = "0.22"
 bcrypt = "0.17"
 bytes = "1"
 cbc = "0.1"
+flate2 = "1"
 # Matcher group: the PHP/Kotlin patterns use look-arounds (`(?<!â€¦)`, `(?=â€¦)`),
 # which the `regex` crate deliberately does not support. fancy-regex falls back
 # to `regex` for every pattern without one, so the cost is confined to the few

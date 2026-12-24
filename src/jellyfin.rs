@@ -2509,7 +2509,67 @@ fn jf_log(ctx: &ReqCtx, method: &str, path: &str, status: u16) {
     }
 }
 
+static WEBCLIENT_EXTRACT: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn ensure_webclient() {
+    let dir = storage_path("webclient");
+    if dir.join("index.html").is_file() {
+        return;
+    }
+    let guard = WEBCLIENT_EXTRACT.get_or_init(|| Mutex::new(())).lock();
+    if dir.join("index.html").is_file() {
+        return;
+    }
+    let Some(gz) = crate::assets::get("jellyfin-web.gz") else {
+        return;
+    };
+    let mut raw = Vec::new();
+    if std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz), &mut raw).is_err()
+        || raw.len() < 8
+    {
+        return;
+    }
+    let mut mlen_bytes = [0u8; 8];
+    mlen_bytes.copy_from_slice(&raw[..8]);
+    let Some(meta_end) = 8usize.checked_add(u64::from_le_bytes(mlen_bytes) as usize) else {
+        return;
+    };
+    if meta_end > raw.len() {
+        return;
+    }
+    let entries: Vec<Value> = serde_json::from_slice(&raw[8..meta_end]).unwrap_or_default();
+    let data = &raw[meta_end..];
+    let _ = std::fs::create_dir_all(&dir);
+    for entry in entries {
+        let Some(rel) = entry.get("p").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        let off = entry.get("o").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
+        let len = entry.get("n").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
+        let Some(end) = off.checked_add(len) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        let target = dir.join(rel);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(target, &data[off..end]);
+    }
+    drop(guard);
+}
+
 fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
+    ensure_webclient();
     let p = ctx.path.as_str();
     let rest = p.strip_prefix("/web").unwrap_or("");
     let decoded = crate::download::percent_decode(rest.trim_start_matches('/'));
@@ -2524,39 +2584,33 @@ fn serve_web(ctx: &ReqCtx, method: &str) -> Response {
         parts.push(part);
     }
     let is_head = method.eq_ignore_ascii_case("HEAD");
-    let rel = if parts.is_empty() {
-        "index.html".to_string()
-    } else {
-        parts.join("/")
-    };
-    let asset = format!("web/{}", rel);
-    let mut file = crate::assets::get(&asset);
-    let mut is_index = rel == "index.html";
-    if file.is_none() {
-        // SPA fallback for /web/ paths without a file extension.
-        let has_ext = parts.last().map(|x| x.contains('.')).unwrap_or(false);
-        if !has_ext {
-            file = crate::assets::get("web/index.html");
-            is_index = true;
-        }
+    let mut path = storage_path("webclient");
+    for part in &parts {
+        path.push(part);
     }
-    let Some(file) = file else {
-        return not_found_json();
-    };
-    let ctype = if is_index {
-        "text/html; charset=utf-8"
-    } else if rel.ends_with(".webmanifest") {
-        "application/manifest+json"
-    } else {
-        crate::routes::content_type_for(std::path::Path::new(&rel))
-    };
-    let cache = if is_index
-        || rel.ends_with(".webmanifest")
-        || rel == "jellyfin-desktop-bridge.js"
-    {
-        "no-cache"
-    } else {
-        "public, max-age=3600"
+    if path.is_dir() {
+        path.push("index.html");
+    }
+    let (file, ctype, cache) = match std::fs::read(&path) {
+        Ok(b) => {
+            let ctype = crate::routes::content_type_for(&path);
+            let last = parts.last().copied().unwrap_or("");
+            let cache = if last.is_empty() || last == "index.html" || last == "config.json" {
+                "no-cache"
+            } else {
+                "public, max-age=3600"
+            };
+            (b, ctype, cache)
+        }
+        Err(_) => {
+            // SPA fallback for /web/ paths without a file extension.
+            let has_ext = parts.last().map(|x| x.contains('.')).unwrap_or(false);
+            let index = storage_path("webclient").join("index.html");
+            match std::fs::read(&index) {
+                Ok(b) if !has_ext => (b, "text/html; charset=utf-8", "no-cache"),
+                _ => return not_found_json(),
+            }
+        }
     };
     let len = file.len();
     let body = if is_head { Body::empty() } else { Body::from(file) };
@@ -2585,13 +2639,13 @@ pub async fn handle(state: &Arc<AppState>, ctx: &ReqCtx, method: &str, body: &st
                 || (ua.contains("android")
                     && (ua.contains("; wv") || ua.contains("version/4.0")))
         };
-    if p == "/"
-        && (m == "HEAD" || android_webview)
-        && crate::assets::get("web/index.html").is_some()
-    {
-        let resp = redirect("/web/index.html");
-        jf_log(ctx, &m, &p, resp.status().as_u16());
-        return Some(resp);
+    if p == "/" && (m == "HEAD" || android_webview) {
+        ensure_webclient();
+        if storage_path("webclient").join("index.html").is_file() {
+            let resp = redirect("/web/index.html");
+            jf_log(ctx, &m, &p, resp.status().as_u16());
+            return Some(resp);
+        }
     }
     if p == "/web" || p.starts_with("/web/") {
         let resp = serve_web(ctx, &m);

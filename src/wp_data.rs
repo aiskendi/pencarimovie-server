@@ -636,7 +636,7 @@ pub fn media_id_pairs(prefix: &str, value: &str, imdb_id: &str) -> Vec<(String, 
     out
 }
 
-/// The `{name, year}` this id was resolved to earlier (`ext_meta_<id>.json`).
+/// The `{name, year, aka}` this id was resolved to earlier (`ext_meta_<id>.json`).
 ///
 /// This is the LOCAL half of self-discovery, and the reason the whole thing is
 /// instant: the origin's `media_ids_idx` write is not readable right away
@@ -644,12 +644,17 @@ pub fn media_id_pairs(prefix: &str, value: &str, imdb_id: &str) -> Vec<(String, 
 /// `{"written":3}` while `lookup-id?prefix=imdb&id=tt35062707` kept answering
 /// 404 for minutes), so a resolution that only wrote to the origin would be
 /// re-derived on every single request.
-pub fn ext_meta_cached(media_id: &str) -> Option<(String, String)> {
+pub fn ext_meta_cached(media_id: &str) -> Option<(String, String, String)> {
     let key = media_id.trim().to_lowercase();
     if key.is_empty() {
         return None;
     }
     let hit = crate::cache::get("ext_meta", &key)?;
+    // Entries written before `aka` became part of the local identity memory
+    // are a miss, so the next open reads the origin row's aka again.
+    if hit.get("aka").is_none() {
+        return None;
+    }
     let title = hit.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if title.is_empty() {
         return None;
@@ -659,10 +664,11 @@ pub fn ext_meta_cached(media_id: &str) -> Option<(String, String)> {
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     };
-    Some((title, year))
+    let aka = hit.get("aka").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    Some((title, year, aka))
 }
 
-fn ext_meta_store(media_id: &str, title: &str, year: &str) {
+fn ext_meta_store(media_id: &str, title: &str, year: &str, aka: &str) {
     let key = media_id.trim().to_lowercase();
     if key.is_empty() || title.trim().is_empty() {
         return;
@@ -670,7 +676,7 @@ fn ext_meta_store(media_id: &str, title: &str, year: &str) {
     crate::cache::put(
         "ext_meta",
         &key,
-        &serde_json::json!({"name": title.trim(), "year": year.trim()}),
+        &serde_json::json!({"name": title.trim(), "year": year.trim(), "aka": aka.trim()}),
         EXT_META_TTL,
         0,
     );
@@ -697,10 +703,12 @@ pub fn media_ids_upsert(
     year: i64,
     imdb_id: &str,
     media_type: &str,
+    aka: &str,
 ) {
     let title = title.trim().to_string();
     // Owned, because the spawned task outlives this call's borrows.
     let media_type = media_type.to_string();
+    let aka = aka.trim().to_string();
     if post_id <= 0 || pairs.is_empty() || title.is_empty() {
         return;
     }
@@ -717,6 +725,7 @@ pub fn media_ids_upsert(
         ("imdb_id".to_string(), imdb_id.trim().to_string()),
         ("media_type".to_string(), media_type.to_string()),
         ("post_id".to_string(), post_id.to_string()),
+        ("aka".to_string(), aka.clone()),
     ];
     let url = format!("{}/media-ids", config::wp_api_base().trim_end_matches('/'));
     let pairs_for_log: Vec<String> = pairs.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
@@ -741,6 +750,7 @@ pub fn media_ids_upsert(
                 "title": title,
                 "year": year,
                 "media_type": media_type,
+                "aka": aka,
                 "written": written,
                 "ok": ok,
             }),
@@ -766,12 +776,13 @@ pub fn remember_external_identity(
     year: &str,
     imdb_id: &str,
     media_type: &str,
+    aka: &str,
 ) -> bool {
     let title = title.trim();
     if title.is_empty() {
         return false;
     }
-    ext_meta_store(media_id, title, year);
+    ext_meta_store(media_id, title, year, aka);
     let pairs = media_id_pairs(prefix, value, imdb_id);
     if pairs.is_empty() {
         return false;
@@ -784,6 +795,7 @@ pub fn remember_external_identity(
         year_n,
         imdb_id,
         media_type,
+        aka,
     );
     true
 }
@@ -1424,7 +1436,8 @@ mod tests {
             "",
             "2026",
             "tt35062707",
-            "movie"
+            "movie",
+            ""
         ));
         assert!(!remember_external_identity(
             "tt35062707",
@@ -1433,7 +1446,31 @@ mod tests {
             "   ",
             "",
             "",
-            "movie"
+            "movie",
+            ""
         ));
+    }
+
+    #[test]
+    fn ext_meta_memory_keeps_the_alias() {
+        let id = "tt-test-aka-memory";
+        ext_meta_store(id, "English Name", "2026", "Alternate Name");
+        assert_eq!(
+            ext_meta_cached(id),
+            Some(("English Name".to_string(), "2026".to_string(), "Alternate Name".to_string()))
+        );
+        crate::cache::invalidate("ext_meta", id);
+
+        // A pre-aka entry is treated as a miss so lookup_id can supply the alias.
+        let old_id = "tt-test-aka-old-entry";
+        crate::cache::put(
+            "ext_meta",
+            old_id,
+            &serde_json::json!({"name": "Old Name", "year": "2025"}),
+            60,
+            0,
+        );
+        assert!(ext_meta_cached(old_id).is_none());
+        crate::cache::invalidate("ext_meta", old_id);
     }
 }

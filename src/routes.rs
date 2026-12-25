@@ -4044,7 +4044,7 @@ async fn handle_external_stream(
     if year.is_empty() {
         year = jstr(&row, "release_year");
     }
-    let aka = jstr(&row, "aka");
+    let mut aka = jstr(&row, "aka");
     // The episode-name lookup asks about the IMDb id when the row knows one —
     // the PHP's `$imdbId !== '' ? $imdbId : $itemId` (backend.php:17084). A
     // `tvdb:` / `tvmaze:` id is usually NOT served by a meta provider (measured:
@@ -4071,7 +4071,7 @@ async fn handle_external_stream(
     // readable (measured on the live origin: `POST /media-ids` reported
     // `written: 3` while `lookup-id` kept answering 404 for minutes).
     if title.is_empty() {
-        if let Some((t, y)) = remembered {
+        if let Some((t, y, local_aka)) = remembered {
             log(
                 "stream: external id served from the local identity memory",
                 &serde_json::json!({"item_id": item_id, "title": t, "year": y}),
@@ -4081,6 +4081,9 @@ async fn handle_external_stream(
             }
             if year.is_empty() && !y.is_empty() {
                 year = y;
+            }
+            if aka.is_empty() && !local_aka.is_empty() {
+                aka = local_aka;
             }
         }
     }
@@ -4151,6 +4154,7 @@ async fn handle_external_stream(
                     &by_id_year,
                     if prefix == "imdb" { &value } else { "" },
                     if kind == "series" { "tvseries" } else { "movie" },
+                    &aka,
                 );
             }
             // A SERIES' by-id page is ONE page of the whole show, not the episode.
@@ -4241,6 +4245,7 @@ async fn handle_external_stream(
                         &year,
                         &imdb_for_write,
                         if kind == "series" { "tvseries" } else { "movie" },
+                        &aka,
                     );
                 }
             }
@@ -8792,6 +8797,12 @@ async fn handle_meta(ctx: &ReqCtx, path: &str) -> Response {
                 } else {
                     String::new()
                 };
+                // The upstream meta has no original-title field; keep the alias
+                // already stored on the origin in the local identity memory too.
+                let existing_aka = {
+                    let row = crate::wp_data::lookup_id(&prefix, &value).await;
+                    jstr(&row, "aka")
+                };
                 crate::wp_data::remember_external_identity(
                     &crate::upstream::strip_episode_suffix(&id),
                     prefix,
@@ -8804,6 +8815,7 @@ async fn handle_meta(ctx: &ReqCtx, path: &str) -> Response {
                     } else {
                         "movie"
                     },
+                    &existing_aka,
                 );
             }
         }

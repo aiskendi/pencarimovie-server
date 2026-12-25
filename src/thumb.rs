@@ -22,7 +22,6 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::cache;
-use crate::resolve::resolve_shortcode_cached;
 use crate::respond::rtrim;
 use crate::telegram;
 use crate::AppState;
@@ -133,42 +132,6 @@ async fn entry_for(state: &Arc<AppState>) -> Option<(String, Arc<telegram::BotEn
         None => state.telegram.boot(&bot, None).await.ok()?,
     };
     Some((bot, entry))
-}
-
-/// Pick a bot whose resolve cache already holds this code. The file-catalog
-/// prewarm fills lanes in parallel; using the primary for every poster made a
-/// warmed non-primary row invisible and sent the thumbnail down `/resolve-file`.
-async fn entry_for_code(
-    state: &Arc<AppState>,
-    code: &str,
-) -> Option<(String, Arc<telegram::BotEntry>)> {
-    let active = crate::session::get_bot_id();
-    if !active.is_empty() && resolve_shortcode_cached(code, &active).is_some() {
-        if let Some(entry) = state.telegram.get(&active).await {
-            return Some((active, entry));
-        }
-    }
-    for bot in crate::resolve::lane_warm_targets(&active) {
-        if bot.is_empty() || bot == active || crate::session::is_bot_dead(&bot) {
-            continue;
-        }
-        if resolve_shortcode_cached(code, &bot).is_none() {
-            continue;
-        }
-        let entry = match state.telegram.get(&bot).await {
-            Some(entry) => entry,
-            None => match state.telegram.boot(&bot, None).await {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            },
-        };
-        crate::log::log(
-            "thumb: using batch-cached bot",
-            &serde_json::json!({"short_code": code, "bot_id": bot}),
-        );
-        return Some((bot, entry));
-    }
-    entry_for(state).await
 }
 
 /// The MUSIC variant of [`poster_url`]: only the retired `/tgthumb/` route is
@@ -361,25 +324,8 @@ pub async fn serve(state: &Arc<AppState>, short_code: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let (bot, entry, resolved) =
-        if let Some(winner) = crate::download::resolve_thumbnail_lane(code, 0).await {
-            (winner.bot_id, winner.entry, winner.target)
-        } else {
-            let (bot, entry) = entry_for_code(state, code).await?;
-            let resolved = match crate::download::resolve_download_target(code, &bot, 0, None, false)
-                .await
-            {
-                Ok(target) => target,
-                Err(e) => {
-                    crate::log::log(
-                        "thumb: message-first resolve failed",
-                        &serde_json::json!({"short_code": code, "bot_id": bot, "reason": e}),
-                    );
-                    return None;
-                }
-            };
-            (bot, entry, resolved)
-        };
+    let winner = crate::download::resolve_lane_winner(code, 0).await?;
+    let (bot, entry, resolved) = (winner.bot_id, winner.entry, winner.target);
 
     // The permit covers the RESOLVE as well as the read. A catalog page asks for
     // ~50 posters at once, and the origin's `/resolve-file` answers 503 and

@@ -132,6 +132,20 @@ fn dc_candidate(ipv4: std::net::Ipv4Addr, step: usize) -> (std::net::Ipv4Addr, u
     }
 }
 
+/// The DC walk was the fix for a partial DC outage. Normal boots now use
+/// Telegram's stored DC address; set `PM_DC_WALK=1` to opt back into the
+/// cross-port/cross-address walk while a DC is unhealthy.
+fn dc_walk_enabled() -> bool {
+    crate::storage::env("PM_DC_WALK")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// A `Session` backed by one JSON file. Every mutation is persisted at once
 /// (write to a temp file then rename) so a restart reuses the auth keys.
 pub struct JsonSession {
@@ -208,20 +222,16 @@ impl Session for JsonSession {
 
     /// The address grammers dials for this DC.
     ///
-    /// A DC that already holds an auth key is returned untouched — that key was
-    /// negotiated with that address, and re-pointing a live session would break
-    /// a working install. Any DC *without* a key is a login in progress, and
-    /// that is the case a filtered network breaks: answer with the next port in
-    /// [`DC_PORTS`] each time the sender re-connects, so a blocked 443 is
-    /// followed by 80, then 88, then 5222 instead of the same dead socket.
-    /// `set_dc_option()` persists whichever one finally answered, so the
-    /// rotation heals itself.
+    /// A DC that already holds an auth key is returned untouched. Normal boots
+    /// also return a fresh DC's stored address untouched. Only an explicit
+    /// `PM_DC_WALK=1` opts into the [`DC_PORTS`]/[`DC_FALLBACK_IPV4`] walk for a
+    /// partial DC outage.
     fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
         let d = self.lock()?;
         let Some(opt) = d.dc_options.get(&dc_id).cloned() else {
             return Ok(None);
         };
-        if opt.auth_key.is_some() {
+        if opt.auth_key.is_some() || !dc_walk_enabled() {
             return Ok(Some(opt));
         }
         let (ip, port) = {
@@ -1798,23 +1808,23 @@ impl TelegramPool {
 mod tests {
     use super::*;
 
-    /// The MadelineProto retry, at the seam grammers actually re-reads.
-    ///
-    /// A DC with no auth key is a login in progress — the state a filtered
-    /// network breaks — so consecutive connects must land on 443, then 80, 88,
-    /// 5222 and wrap, instead of dialling the same dead socket forever.
+    /// The DC walk is now an explicit outage opt-in. With normal settings a
+    /// fresh DC must keep the stored address grammers already has, instead of
+    /// walking ports/addresses on every reconnect.
     #[test]
-    fn a_fresh_dc_rotates_ports_like_madelineproto() {
+    fn a_fresh_dc_uses_its_stored_address_without_the_walk() {
         let dir = std::env::temp_dir().join(format!("pm-dc-rotate-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let file = dir.join("session.rust.json");
         let _ = fs::remove_file(&file);
         // No file on disk: grammers' default session, which is 5 DCs with no keys.
         let session = JsonSession::load(&file);
-        let ports: Vec<u16> = (0..5)
-            .map(|_| session.dc_option(2).unwrap().expect("DC 2 is known").ipv4.port())
-            .collect();
-        assert_eq!(ports, DC_PORTS.iter().copied().chain([DC_PORTS[0]]).collect::<Vec<u16>>());
+        if std::env::var("PM_DC_WALK").map(|v| v == "1" || v == "true").unwrap_or(false) {
+            return; // the opt-in walk is covered by dc_candidate below
+        }
+        let first = session.dc_option(2).unwrap().expect("DC 2 is known").ipv4;
+        let second = session.dc_option(2).unwrap().expect("DC 2 is known").ipv4;
+        assert_eq!(first, second, "normal boot keeps the stored DC endpoint");
         let _ = fs::remove_file(&file);
     }
 

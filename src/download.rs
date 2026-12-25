@@ -4412,16 +4412,15 @@ async fn first_lane_winner(
     }
 }
 
-/// Winner of the same message-first lane race `/api/download` runs, limited to
-/// lanes that already have a cached resolve row. Thumbnails only need a poster;
-/// racing every lane would turn one `<img>` into a fleet-wide cold resolve.
+/// The same message-first lane race `/api/download` runs. Thumbnail and download
+/// resolve the same file through the same winner lane and message anchor.
 pub(crate) struct ThumbnailLane {
     pub(crate) bot_id: String,
     pub(crate) entry: Arc<crate::telegram::BotEntry>,
     pub(crate) target: MessageDownloadTarget,
 }
 
-pub(crate) async fn resolve_thumbnail_lane(
+pub(crate) async fn resolve_lane_winner(
     short_code: &str,
     expected_size: u64,
 ) -> Option<ThumbnailLane> {
@@ -4432,8 +4431,7 @@ pub(crate) async fn resolve_thumbnail_lane(
         if !lane.usable() {
             continue;
         }
-        let bot = lane.bot_id();
-        if bot.is_empty() || resolve_shortcode_cached(short_code, &bot).is_none() {
+        if lane.bot_id().is_empty() {
             continue;
         }
         let api_id = lane.api_id;

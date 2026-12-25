@@ -4327,10 +4327,14 @@ async fn handle_external_stream(
         year = resolved_year;
     }
     // AKA fallback: "Superstition" finds nothing, "Khurafat" finds the files.
-    if files.is_empty() && !aka.is_empty() {
+    // The title search can also answer with a non-empty set of DIFFERENT films
+    // (same title, wrong year/garbage rows); that is not a reason to skip the
+    // alternate-title rung.
+    if title_results_need_aka(kind, &files, &title, &year, &aka) {
         let (r2, _, f2) = crate::wp_data::stream_files_by_title(kind, &aka, &year, item_id).await;
         if !f2.is_empty() {
             files = f2;
+            resolved = r2.clone();
             title = if r2.is_empty() { aka.clone() } else { r2 };
         }
     }
@@ -4491,6 +4495,35 @@ async fn handle_external_stream(
         )
         .await,
     )
+}
+
+/// When to spend the extra origin title search for the alternate title.
+///
+/// `aka` is carried on `media_ids_idx` rows; a title search can return files for
+/// a different film with the same name.  For movies, check the actual matcher
+/// result instead of only `files.is_empty()` (the old gate) so the alternate
+/// title still runs when the primary search answered with non-matching rows.
+/// The series ladder is deliberately left on its existing `files.is_empty()`
+/// gate: its titles/episode probes follow a separate matcher.
+fn title_results_need_aka(
+    kind: &str,
+    files: &[crate::wp_data::WpFile],
+    title: &str,
+    year: &str,
+    aka: &str,
+) -> bool {
+    if aka.is_empty() {
+        return false;
+    }
+    if files.is_empty() {
+        return true;
+    }
+    if kind != "movie" {
+        return false;
+    }
+    !files.iter().any(|f| {
+        crate::matcher::movie_file_matches_title(&f.title, title, year, &f.caption, aka)
+    })
 }
 
 /// Does the origin's by-id page actually carry the requested episode?
@@ -13334,6 +13367,55 @@ mod tests {
         assert!(
             bare.exclude_no_seek,
             "a hand-written config without the seeded base still parses the flag on"
+        );
+    }
+
+    #[test]
+    fn aka_search_runs_when_title_results_are_all_unmatched() {
+        use crate::wp_data::WpFile;
+        assert!(
+            title_results_need_aka("movie", &[], "Superstition", "2011", "Khurafat"),
+            "an empty title search must still try the alternate title"
+        );
+        let wrong = vec![WpFile {
+            title: "Something.Else.2011.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            title_results_need_aka("movie", &wrong, "Superstition", "2011", "Khurafat"),
+            "rows matching neither title nor aka must trigger the alternate-title search"
+        );
+        let aka_named = vec![WpFile {
+            title: "Khurafat.Perjanjian.Syaitan.2011.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            !title_results_need_aka("movie", &aka_named, "Superstition", "2011", "Khurafat"),
+            "files already matching the aka need no extra search"
+        );
+        assert!(
+            !title_results_need_aka("movie", &wrong, "Superstition", "2011", ""),
+            "without an aka there is nothing new to search"
+        );
+        let good = vec![WpFile {
+            title: "Evil.Eye.2026.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            !title_results_need_aka("movie", &good, "Evil Eye", "2026", "Ain"),
+            "a usable title match must not pay for an extra origin call"
+        );
+        let aka_file = vec![WpFile {
+            title: "Ain.2026.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            !title_results_need_aka("movie", &aka_file, "Evil Eye", "2026", "Ain"),
+            "rows already matched through aka need no extra search"
+        );
+        assert!(
+            !title_results_need_aka("series", &wrong, "Superstition", "2011", "Khurafat"),
+            "the series path keeps its existing files.is_empty() gate"
         );
     }
 }

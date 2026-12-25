@@ -392,16 +392,41 @@ async fn resolve_download_target_inner(
     let mut fresh = force_fresh;
     const MAX_RESOLVE_ATTEMPTS: u32 = 4;
     let mut attempts = 0u32;
-    // An anchor-only fresh answer still carries the identity to validate against
-    // from the earlier plain row, but never takes an id from that row.
-    let mut metadata_row = if force_fresh {
-        resolve_shortcode_cached(short_code, bot_id)
-    } else {
+    // A successful read normally leaves this row in the resolve cache. Reuse its
+    // message anchor and metadata on the next download rather than asking the
+    // origin again; the message itself is still read for a fresh file_reference.
+    let cached = resolve_shortcode_cached(short_code, bot_id);
+    let mut metadata_row = if force_fresh { cached.clone() } else { None };
+    let mut cached_row = if force_fresh {
         None
+    } else {
+        match cached {
+            Some(row) if message_anchor(&row, bot_id).is_ok() => {
+                metadata_row = Some(row.clone());
+                log(
+                    "download resolve cache hit",
+                    &serde_json::json!({
+                        "short_code": short_code,
+                        "bot_id": bot_id,
+                        "message_id": jnum(&row, "src_message_id"),
+                    }),
+                );
+                Some(row)
+            }
+            Some(_) => {
+                crate::resolve::invalidate_resolve_cache(short_code, bot_id);
+                None
+            }
+            None => None,
+        }
     };
     loop {
         attempts += 1;
-        let (mut row, status) = crate::resolve::resolve_file_once(short_code, bot_id, fresh).await;
+        let (mut row, status) = if let Some(row) = cached_row.take() {
+            (row, 200u16)
+        } else {
+            crate::resolve::resolve_file_once(short_code, bot_id, fresh).await
+        };
         // A 410 here can mean this lane's bot was deactivated, not that the file
         // is missing. Retire it and schedule the lane re-enrol, exactly like the
         // legacy resolve ladder does; otherwise fresh=1 retries a dead bot.
@@ -449,6 +474,7 @@ async fn resolve_download_target_inner(
         let (msg, peer) = match anchor {
             Ok(anchor) => anchor,
             Err(why) => {
+                crate::resolve::invalidate_resolve_cache(short_code, bot_id);
                 if attempts >= MAX_RESOLVE_ATTEMPTS {
                     return Err(format!(
                         "message-first resolve failed for {short_code}/{bot_id} (status {status}): {why}"
@@ -484,11 +510,25 @@ async fn resolve_download_target_inner(
         .await
         {
             Ok(mut target) => {
-                save_resolve_cache(short_code, bot_id, &row);
-                target.row = row;
+                // Cache the proven message anchor and the id rebuilt around the
+                // document Telegram just returned. This is what the next request
+                // can reuse without another resolve-file call.
+                let mut cache_row = row;
+                if let Some(obj) = cache_row.as_object_mut() {
+                    obj.insert("file_id_mt".into(), serde_json::json!(target.file_id));
+                    obj.insert("file_id".into(), serde_json::json!(target.file_id));
+                    obj.insert("src_message_id".into(), serde_json::json!(target.message_id));
+                    obj.insert("src_peer_id".into(), serde_json::json!(target.peer_id));
+                    if target.target.size > 0 {
+                        obj.insert("file_size".into(), serde_json::json!(target.target.size));
+                    }
+                }
+                save_resolve_cache(short_code, bot_id, &cache_row);
+                target.row = cache_row;
                 return Ok(target);
             }
             Err(why) => {
+                crate::resolve::invalidate_resolve_cache(short_code, bot_id);
                 if attempts >= MAX_RESOLVE_ATTEMPTS {
                     return Err(format!(
                         "message-first resolve failed for {short_code}/{bot_id} (status {status}): {why}"
@@ -570,6 +610,7 @@ async fn refresh_download_target(
             ),
         }
     }
+    crate::resolve::invalidate_resolve_cache(short_code, bot_id);
     resolve_download_target(
         short_code,
         bot_id,

@@ -8245,6 +8245,43 @@ async fn file_catalog_metas(
     metas
 }
 
+/// Warm the resolve cache for a `manifest.json` file-catalog/search page.
+///
+/// The `other/*` rows render `/thumb/<short_code>` when a file has no stored
+/// thumbnail. A cache miss there used to make the browser fetch a poster through
+/// a single `/resolve-file` relay. Batch the page's codes first; waiting briefly
+/// for the primary bot means its `/thumb` requests find `resolve_shortcode_cached`
+/// already filled. The normal lane-wide fan-out then warms playback targets.
+async fn warm_file_catalog(metas: &[Value]) {
+    let mut codes: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for meta in metas {
+        let Some(code) = meta
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.strip_prefix("pm_file_"))
+            .filter(|code| !code.is_empty())
+        else {
+            continue;
+        };
+        if seen.insert(code.to_string()) {
+            codes.push(code.to_string());
+        }
+    }
+    if codes.is_empty() {
+        return;
+    }
+    let primary = get_bot_id();
+    if !primary.is_empty() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::resolve::warmup_resolve_batch(&codes, &primary),
+        )
+        .await;
+    }
+    crate::resolve::prewarm_streams_batch(codes, &primary, "file-catalog");
+}
+
 async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
     let Some((item_type, cat_id, extra)) = split_addon(path, "/catalog/") else {
         return stremio_json(200, &serde_json::json!({"metas": []}), "no-store");
@@ -8319,6 +8356,15 @@ async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
     let cat_key = format!("{}|{}|{}", item_type, cat_id, extra);
     if let Some(hit) = crate::cache::get("catalog", &cat_key) {
         if hit.get("metas").and_then(|m| m.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+            if item_type == "other" || cat_id.starts_with("pm_topkw_") {
+                warm_file_catalog(
+                    hit.get("metas")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                )
+                .await;
+            }
             log(
                 "catalog served from cache",
                 &serde_json::json!({"type": item_type, "id": cat_id}),
@@ -8355,6 +8401,13 @@ async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
         }
         metas.extend(file_catalog_metas(&ctx.base_url, &cat_id, &search, &genre, &year, skip).await);
         let body = serde_json::json!({"metas": metas});
+        warm_file_catalog(
+            body.get("metas")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+        .await;
         if body
             .get("metas")
             .and_then(|m| m.as_array())

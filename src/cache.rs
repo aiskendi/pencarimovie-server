@@ -52,6 +52,12 @@ const CAP_PER_SHARD: usize = 512;
 /// Stream-list and catalog JSON values are much larger than the old estimate.
 /// Bound each shard by approximate value bytes as well as entry count.
 const BYTES_PER_SHARD: usize = 4 * 1024 * 1024;
+/// Resolve rows deliberately have no time-to-live. L1 still evicts them at its
+/// capacity limits, and the periodic sweep trims the same prefix in L2 to the
+/// same total entry budget so the on-disk table is bounded too.
+const RESOLVE_MAX_ROWS: usize = CAP_PER_SHARD * SHARDS;
+/// An expiry far enough away to mean "never"; keeps `now + ttl` well inside i64.
+pub const NO_TTL: i64 = i64::MAX / 4;
 /// `\u{1f}` cannot appear in a URL, a short code or a bot id, so prefix and key can
 /// never collide (`resolve:abc` vs `resolve:a` + `bc`).
 const SEP: char = '\u{1f}';
@@ -469,6 +475,105 @@ impl L2 {
         }
     }
 
+    /// Move existing rows under this prefix to the no-TTL deadline, so rows
+    /// written before the TTL was removed do not disappear on their old clock.
+    fn refresh_prefix_deadline(&self, prefix: &str, ttl: i64) -> usize {
+        let Ok(mut wtx) = self.db.begin_write() else {
+            return 0;
+        };
+        wtx.set_durability(redb::Durability::None);
+        let head = format!("{prefix}{SEP}");
+        let deadline = now().saturating_add(ttl.max(0));
+        let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
+        match wtx.open_table(TABLE) {
+            Ok(table) => {
+                let Ok(it) = table.iter() else {
+                    return 0;
+                };
+                for (k, v) in it.filter_map(|r| r.ok()) {
+                    if !k.value().starts_with(&head) {
+                        continue;
+                    }
+                    let Some((value, exp, hard)) = decode(v.value()) else {
+                        continue;
+                    };
+                    if exp == deadline && hard == deadline {
+                        continue;
+                    }
+                    if let Some(buf) = encode(&value, deadline, deadline) {
+                        updates.push((k.value().to_string(), buf));
+                    }
+                }
+            }
+            Err(_) => return 0,
+        }
+        if updates.is_empty() {
+            return 0;
+        }
+        let mut n = 0usize;
+        if let Ok(mut table) = wtx.open_table(TABLE) {
+            for (key, buf) in updates {
+                if table.insert(key.as_str(), buf.as_slice()).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        if wtx.commit().is_ok() {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Keep at most `max_rows` rows with this prefix, deleting the oldest
+    /// `resolved_at` first. A no-TTL row is evicted by cache pressure, not time.
+    fn trim_prefix(&self, prefix: &str, max_rows: usize) -> usize {
+        let Ok(mut wtx) = self.db.begin_write() else {
+            return 0;
+        };
+        wtx.set_durability(redb::Durability::None);
+        let head = format!("{prefix}{SEP}");
+        let mut rows: Vec<(i64, String)> = Vec::new();
+        let mut n = 0usize;
+        match wtx.open_table(TABLE) {
+            Ok(mut table) => {
+                {
+                    let Ok(it) = table.iter() else {
+                        return 0;
+                    };
+                    for (k, v) in it.filter_map(|r| r.ok()) {
+                        let key = k.value();
+                        if !key.starts_with(&head) {
+                            continue;
+                        }
+                        let stamp = decode(v.value())
+                            .and_then(|(v, _, _)| v.get("resolved_at").and_then(Value::as_i64))
+                            .unwrap_or(0);
+                        rows.push((stamp, key.to_string()));
+                    }
+                }
+                if rows.len() > max_rows {
+                    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let extra = rows.len() - max_rows;
+                    for (_, key) in rows.into_iter().take(extra) {
+                        if table.remove(key.as_str()).is_ok() {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            Err(_) => return 0,
+        }
+        if n == 0 {
+            return 0;
+        }
+        if wtx.commit().is_ok() {
+            n
+        } else {
+            0
+        }
+    }
+
     fn rows(&self) -> usize {
         let Ok(rtx) = self.db.begin_read() else {
             return 0;
@@ -661,9 +766,15 @@ pub fn clear(prefix: Option<&str>) -> usize {
 
 /// Delete expired entries from both layers. Called from the periodic prune.
 pub fn sweep() -> usize {
+    let renewed = l2()
+        .map(|l| l.refresh_prefix_deadline("resolve", NO_TTL))
+        .unwrap_or(0);
     let a = l1().sweep();
     let b = l2().map(|l| l.sweep()).unwrap_or(0);
-    a + b
+    let c = l2()
+        .map(|l| l.trim_prefix("resolve", RESOLVE_MAX_ROWS))
+        .unwrap_or(0);
+    renewed + a + b + c
 }
 
 pub fn stats() -> Value {
@@ -932,6 +1043,48 @@ mod tests {
         // The table was dropped; writing again must recreate it.
         assert!(db.put("a\u{1f}k2", &json!({"v": "again"}), now + 60, now + 60));
         assert!(db.get("a\u{1f}k2", false).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l2_resolve_sweep_trims_to_max_oldest_first() {
+        let dir = scratch("l2trim");
+        let db = L2::open(&dir.join("cache.redb")).expect("open");
+        let far = i64::MAX / 4;
+        for (i, stamp) in [(1, 500i64), (2, 100), (3, 400), (4, 200), (5, 300)] {
+            assert!(db.put(
+                &ck("resolve", &format!("k{i}")),
+                &json!({"resolved_at": stamp}),
+                far,
+                far
+            ));
+        }
+        assert!(db.put(&ck("wp_json", "keep"), &json!({"v": 1}), far, far));
+
+        assert_eq!(db.trim_prefix("resolve", 2), 3);
+        assert_eq!(db.rows(), 3, "two resolve rows plus the other prefix");
+        assert!(db.get(&ck("resolve", "k1"), false).is_some());
+        assert!(db.get(&ck("resolve", "k3"), false).is_some());
+        assert!(db.get(&ck("resolve", "k2"), false).is_none());
+        assert!(db.get(&ck("resolve", "k4"), false).is_none());
+        assert!(db.get(&ck("resolve", "k5"), false).is_none());
+        assert!(db.get(&ck("wp_json", "keep"), false).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l2_sweep_moves_old_resolve_rows_to_no_ttl() {
+        let dir = scratch("l2renew");
+        let db = L2::open(&dir.join("cache.redb")).expect("open");
+        let t = crate::storage::now();
+        let key = ck("resolve", "old-row");
+        assert!(db.put(&key, &json!({"resolved_at": 1}), t - 10, t - 5));
+        assert!(db.get(&key, false).is_none(), "the old deadline had passed");
+
+        assert_eq!(db.refresh_prefix_deadline("resolve", NO_TTL), 1);
+        assert!(db.get(&key, false).is_some(), "the sweep makes the row live again");
+        assert_eq!(db.sweep(), 0);
+        assert!(db.get(&key, false).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

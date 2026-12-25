@@ -22,7 +22,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::cache;
-use crate::resolve::{resolve_shortcode, resolve_shortcode_cached, resolve_shortcode_fresh};
+use crate::resolve::resolve_shortcode_cached;
 use crate::respond::rtrim;
 use crate::telegram;
 use crate::AppState;
@@ -135,6 +135,42 @@ async fn entry_for(state: &Arc<AppState>) -> Option<(String, Arc<telegram::BotEn
     Some((bot, entry))
 }
 
+/// Pick a bot whose resolve cache already holds this code. The file-catalog
+/// prewarm fills lanes in parallel; using the primary for every poster made a
+/// warmed non-primary row invisible and sent the thumbnail down `/resolve-file`.
+async fn entry_for_code(
+    state: &Arc<AppState>,
+    code: &str,
+) -> Option<(String, Arc<telegram::BotEntry>)> {
+    let active = crate::session::get_bot_id();
+    if !active.is_empty() && resolve_shortcode_cached(code, &active).is_some() {
+        if let Some(entry) = state.telegram.get(&active).await {
+            return Some((active, entry));
+        }
+    }
+    for bot in crate::resolve::lane_warm_targets(&active) {
+        if bot.is_empty() || bot == active || crate::session::is_bot_dead(&bot) {
+            continue;
+        }
+        if resolve_shortcode_cached(code, &bot).is_none() {
+            continue;
+        }
+        let entry = match state.telegram.get(&bot).await {
+            Some(entry) => entry,
+            None => match state.telegram.boot(&bot, None).await {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            },
+        };
+        crate::log::log(
+            "thumb: using batch-cached bot",
+            &serde_json::json!({"short_code": code, "bot_id": bot}),
+        );
+        return Some((bot, entry));
+    }
+    entry_for(state).await
+}
+
 /// The MUSIC variant of [`poster_url`]: only the retired `/tgthumb/` route is
 /// rewritten, the shared placeholder is kept.
 ///
@@ -174,11 +210,6 @@ fn jstr(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
 }
 
-fn file_id_of(v: &Value) -> String {
-    let a = jstr(v, "file_id_mt");
-    if a.is_empty() { jstr(v, "file_id") } else { a }
-}
-
 /// A JPEG SOI/APP0 header. A thumb is one; the media is not, so this is how the
 /// "Telegram answered with the file" case is kept out of a poster.
 fn is_jpeg(b: &[u8]) -> bool {
@@ -200,14 +231,16 @@ fn is_jpeg(b: &[u8]) -> bool {
 ///    that bot's auth bytes, so ours cannot fetch a foreign one: measured
 ///    FILE_REFERENCE_EXPIRED for all sizes on a foreign row, a JPEG on our own).
 ///
-/// One re-resolve on `FILE_REFERENCE_EXPIRED` — the same recovery `/api/download`
-/// performs — is applied to the media path only.
-async fn fetch_thumb(code: &str, bot: &str, entry: &Arc<telegram::BotEntry>) -> Option<Vec<u8>> {
-    let mut res = resolve_shortcode_cached(code, bot).unwrap_or(Value::Null);
-    if file_id_of(&res).is_empty() {
-        res = resolve_shortcode(code, bot, false).await;
-    }
-    let mut file_id = file_id_of(&res);
+/// Both the initial target and the one `FILE_REFERENCE_EXPIRED` retry use the
+/// same message-anchor resolver as `/api/download`.
+async fn fetch_thumb(
+    code: &str,
+    bot: &str,
+    entry: &Arc<telegram::BotEntry>,
+    resolved: crate::download::MessageDownloadTarget,
+) -> Option<Vec<u8>> {
+    let res = resolved.row;
+    let mut file_id = resolved.file_id;
     if file_id.is_empty() {
         crate::log::log("thumb: no file_id", &serde_json::json!({"short_code": code, "bot_id": bot}));
         return None;
@@ -268,8 +301,25 @@ async fn fetch_thumb(code: &str, bot: &str, entry: &Arc<telegram::BotEntry>) -> 
             }
             Err(e) => {
                 if e.file_reference && attempt == 0 {
-                    let fresh = resolve_shortcode_fresh(code, bot).await;
-                    let id = file_id_of(&fresh);
+                    let fresh = match crate::download::resolve_download_target(
+                        code,
+                        bot,
+                        0,
+                        Some(&file_id),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(target) => target,
+                        Err(e) => {
+                            crate::log::log(
+                                "thumb: message-first refresh failed",
+                                &serde_json::json!({"short_code": code, "bot_id": bot, "reason": e}),
+                            );
+                            return None;
+                        }
+                    };
+                    let id = fresh.file_id;
                     // The same id means the origin served its cache (or a 503 with
                     // a stale fallback); retrying spends a round-trip to fail alike.
                     if id.is_empty() || id == file_id {
@@ -311,7 +361,25 @@ pub async fn serve(state: &Arc<AppState>, short_code: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let (bot, entry) = entry_for(state).await?;
+    let (bot, entry, resolved) =
+        if let Some(winner) = crate::download::resolve_thumbnail_lane(code, 0).await {
+            (winner.bot_id, winner.entry, winner.target)
+        } else {
+            let (bot, entry) = entry_for_code(state, code).await?;
+            let resolved = match crate::download::resolve_download_target(code, &bot, 0, None, false)
+                .await
+            {
+                Ok(target) => target,
+                Err(e) => {
+                    crate::log::log(
+                        "thumb: message-first resolve failed",
+                        &serde_json::json!({"short_code": code, "bot_id": bot, "reason": e}),
+                    );
+                    return None;
+                }
+            };
+            (bot, entry, resolved)
+        };
 
     // The permit covers the RESOLVE as well as the read. A catalog page asks for
     // ~50 posters at once, and the origin's `/resolve-file` answers 503 and
@@ -320,7 +388,7 @@ pub async fn serve(state: &Arc<AppState>, short_code: &str) -> Option<Vec<u8>> {
     // every request resolve first, all at the same time.
     let _permit = gate().acquire().await.ok()?;
 
-    let Some(bytes) = fetch_thumb(code, &bot, &entry).await else {
+    let Some(bytes) = fetch_thumb(code, &bot, &entry, resolved).await else {
         cache::put("thumb_miss", code, &serde_json::json!({"miss": 1}), MISS_TTL, 0);
         return None;
     };

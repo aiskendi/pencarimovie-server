@@ -215,12 +215,12 @@ fn id_of(v: &Value) -> String {
 /// the message anchor; the message id and peer are kept so a later expired
 /// reference can first be refreshed by reading that same message.
 #[derive(Clone)]
-struct MessageDownloadTarget {
-    target: DocTarget,
-    file_id: String,
-    message_id: i64,
-    peer_id: i64,
-    row: Value,
+pub(crate) struct MessageDownloadTarget {
+    pub(crate) target: DocTarget,
+    pub(crate) file_id: String,
+    pub(crate) message_id: i64,
+    pub(crate) peer_id: i64,
+    pub(crate) row: Value,
 }
 
 /// The message the origin named, with its peer and bot context. `src_message_id`
@@ -358,7 +358,7 @@ async fn read_download_target(
 ///
 /// A missing anchor or a failed/mismatched read buys exactly one `fresh=1` retry.
 /// It never calls sendMedia, a local mint or a legacy force/nocache ladder.
-async fn resolve_download_target(
+pub(crate) async fn resolve_download_target(
     short_code: &str,
     bot_id: &str,
     expected_size: u64,
@@ -4410,6 +4410,74 @@ async fn first_lane_winner(
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// Winner of the same message-first lane race `/api/download` runs, limited to
+/// lanes that already have a cached resolve row. Thumbnails only need a poster;
+/// racing every lane would turn one `<img>` into a fleet-wide cold resolve.
+pub(crate) struct ThumbnailLane {
+    pub(crate) bot_id: String,
+    pub(crate) entry: Arc<crate::telegram::BotEntry>,
+    pub(crate) target: MessageDownloadTarget,
+}
+
+pub(crate) async fn resolve_thumbnail_lane(
+    short_code: &str,
+    expected_size: u64,
+) -> Option<ThumbnailLane> {
+    let reg = crate::lanes::registry()?;
+    let mut pending: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
+        HashMap::new();
+    for lane in reg.lanes() {
+        if !lane.usable() {
+            continue;
+        }
+        let bot = lane.bot_id();
+        if bot.is_empty() || resolve_shortcode_cached(short_code, &bot).is_none() {
+            continue;
+        }
+        let api_id = lane.api_id;
+        let code = short_code.to_string();
+        let handle = tokio::spawn(async move { lane_io_for(lane, &code, expected_size).await });
+        pending.insert(api_id, (std::time::Instant::now(), handle));
+    }
+    if pending.is_empty() {
+        return None;
+    }
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(preflight_hard_cap_secs());
+    let io = first_lane_winner(&mut pending, deadline).await;
+    for (_, (_, handle)) in pending.drain() {
+        handle.abort();
+    }
+    let io = io?;
+    let bot = io.bot.clone();
+    let target = io.target.read().await.clone();
+    let file_id = io.id.read().ok()?.clone();
+    let message_id = io.message_id.read().ok().map(|v| *v).unwrap_or(0);
+    let peer_id = io.peer_id.read().ok().map(|v| *v).unwrap_or(0);
+    let row = resolve_shortcode_cached(short_code, &bot).unwrap_or(Value::Null);
+    let winner = ThumbnailLane {
+        bot_id: bot.clone(),
+        entry: io.entry.clone(),
+        target: MessageDownloadTarget {
+            target,
+            file_id,
+            message_id,
+            peer_id,
+            row,
+        },
+    };
+    log(
+        "thumb: lane winner",
+        &serde_json::json!({
+            "short_code": short_code,
+            "bot_id": bot,
+            "message_id": message_id,
+            "peer_id": peer_id,
+        }),
+    );
+    Some(winner)
 }
 
 pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {

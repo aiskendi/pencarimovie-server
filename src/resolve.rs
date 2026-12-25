@@ -28,15 +28,12 @@ use crate::log::log;
 use crate::session::{get_bot_id, get_bot_pool, pick_pool_bot};
 use crate::storage::now;
 
-/// Freshness window for a resolved `file_id_mt` (the embedded `file_reference`
-/// dies on Telegram's side; the download path re-resolves on expiry).
-///
-/// 2 h was wrong. Measured on 2026-10-24: every Eclipse track logged
-/// `FILE_REFERENCE_EXPIRED (400)` on its FIRST byte, then a 7-20 s re-resolve the
-/// browser never waited for, so playback died while the origin resolved the same
-/// code instantly. A reference lives ~1 h, so the cache has to expire sooner than
-/// it does: 50 min keeps a hit usable and still saves the resolve on the next tap.
-const RESOLVE_TTL: i64 = 3000;
+/// Resolved rows do not expire on a timer. The downloader reads the cached
+/// message and rebuilds its `file_reference`, so the original id's one-hour
+/// reference lifetime is no longer a reason to throw the row away. The resolve
+/// cache is bounded by cache capacity instead: L1 by its shard limits and the
+/// periodic sweep trims the L2 prefix to its max-row limit, oldest first.
+const RESOLVE_TTL: i64 = cache::NO_TTL;
 /// The "one refresh per burst" memo the player's parallel Range requests share.
 const FRESH_MEMO_TTL: i64 = 10;
 /// How long a FAILED prewarm resolve suppresses a retry for that code.
@@ -1656,6 +1653,20 @@ pub async fn resolve_shortcodes_batch_ext(
     } else {
         bot_id.trim().to_string()
     };
+    // The batch is for CACHE FILLING. A code that already has a full resolve row
+    // for this bot is part of the answer, not another reason to call the origin.
+    for code in &codes {
+        if let Some(row) = resolve_shortcode_cached(code, &effective) {
+            out.insert(code.clone(), row);
+        }
+    }
+    let codes: Vec<String> = codes
+        .into_iter()
+        .filter(|code| !out.contains_key(code))
+        .collect();
+    if codes.is_empty() {
+        return out;
+    }
 
     // Ã¢â€â‚¬Ã¢â€â‚¬ Request coalescing + client-side memo Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
     // The memo key is order-independent, so two callers that walk the same list
@@ -1670,10 +1681,8 @@ pub async fn resolve_shortcodes_batch_ext(
                 "resolve batch memo hit - no origin request",
                 &serde_json::json!({"codes": codes.len(), "bot_id": effective}),
             );
-            return obj
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<HashMap<String, Value>>();
+            out.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+            return out;
         }
     }
     let gate = batch_lock(&memo_key);
@@ -1685,10 +1694,8 @@ pub async fn resolve_shortcodes_batch_ext(
                 "resolve batch memo hit after coalescing",
                 &serde_json::json!({"codes": codes.len(), "bot_id": effective}),
             );
-            return obj
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<HashMap<String, Value>>();
+            out.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+            return out;
         }
     }
 
@@ -2403,6 +2410,32 @@ mod tests {
         save_resolve_cache("batch1", "test-bot", &full);
         let hit = resolve_shortcode_cached("batch1", "test-bot").expect("a full row is usable");
         assert_eq!(hit["title"], "02.Billie.Eilish.LUNCH.flac");
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_row_is_reused_without_an_origin_call() {
+        let code = "batch-local-reuse-test";
+        let bot = "batch-local-reuse-bot";
+        let row = serde_json::json!({
+            "ok": 1,
+            "file_id_mt": "AQADbatch",
+            "file_size": 123456,
+            "title": "Batch.Local.Reuse.mkv",
+            "mime": "video/x-matroska",
+            "bot_id": bot,
+            "message_id": 42,
+            "src_message_id": 42,
+            "src_peer_id": 987654321i64
+        });
+        save_resolve_cache(code, bot, &row);
+
+        // A one-second timeout proves this is answered locally: if the cache
+        // prefilter missed, this would have to reach the origin.
+        let got = resolve_shortcodes_batch_ext(&[code.to_string()], bot, 1, false).await;
+        let hit = got.get(code).expect("cached code is part of the batch answer");
+        assert_eq!(hit["file_id_mt"], "AQADbatch");
+        assert_eq!(hit["src_message_id"], 42);
+        assert_eq!(hit["src_peer_id"], 987654321i64);
     }
 
     /// The origin's verdict on a DEAD BOT must be recognised without guessing

@@ -3037,11 +3037,14 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 /* ── stream route ─────────────────────────────────────────────────────────── */
 
 async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
-    // ONE origin-policy snapshot per request: the response cache key, every
-    // matcher call and every alias origin search below use THIS revision (no
-    // mixing even if origin publishes a new one meanwhile). The refresh is
-    // TTL-bounded; a missing /client-policy keeps the previous snapshot.
-    let policy = crate::match_policy::snapshot().await;
+    // ONE origin-policy snapshot per request, keyed by the BASE item id (a
+    // trailing :S:E is stripped by snapshot_for): the response cache key,
+    // every matcher call and every alias origin search below use THIS revision
+    // (no mixing even if origin publishes a new one meanwhile). The revision is
+    // a per-item content hash, so an edit to one title cannot invalidate another
+    // title's cached list. Refresh is TTL-bounded and non-blocking; a missing
+    // /client-policy keeps this key's previous snapshot.
+    let policy = crate::match_policy::snapshot_for(item_id).await;
     // `/stream/*` response cache (300 s), the equivalent of the PHP's
     // `stream_cache_*.json`. Checked BEFORE any origin/upstream work, so a warm
     // list costs one hash lookup. `finish_streams()` fills it. The active
@@ -3481,6 +3484,22 @@ async fn handle_post_stream(
     // row knows it for a post id; an empty value simply means "no evidence"
     // (the guard fails OPEN), exactly like the PHP's `$episodeMediaId`.
     let imdb_id = jstr(&row, "imdb_id");
+    // PER-EPISODE POLICY: an entry for the EXACT requested (season, episode)
+    // replaces the normal effective-season substitution and is terminal. Done
+    // before any post/episode file search so the wrong S01E01 list is never
+    // fetched or shown (S0E1 here is a special movie, not episode 1).
+    if let Some(plan) = policy_episode_plan(policy, season, episode, &year) {
+        return build_policy_episode_alias_streams(
+            ctx,
+            item_type,
+            item_id,
+            &imdb_id,
+            &plan,
+            upstream,
+            policy,
+        )
+        .await;
+    }
     if title.is_empty() {
         log(
             "stream: post has no title",
@@ -3591,6 +3610,7 @@ async fn handle_post_stream(
         eff_episode,
         upstream,
         policy,
+        false,
     )
     .await
 }
@@ -3606,6 +3626,140 @@ fn effective_season_episode(is_series: bool, season: i32, episode: i32) -> (i32,
     } else {
         (0, 0)
     }
+}
+
+/// Cap on how many aliases of ONE matched episode entry are tried as origin
+/// title searches (the entry's normalized alias list is already bounded).
+const MAX_POLICY_EPISODE_ALIAS_SEARCHES: usize = 4;
+
+/// A matched per-episode policy entry resolved into matcher/build semantics.
+struct PolicyEpisodePlan<'a> {
+    aliases: &'a [String],
+    media_type: &'a str,
+    year: String,
+    season: i32,
+    episode: i32,
+    force_movie: bool,
+}
+
+/// Pure chooser used by both the external (`tt…`) and the post (`pm:post:…`)
+/// stream paths: a policy entry for the EXACT requested `(season, episode)`
+/// replaces the normal [`effective_season_episode()`] substitution (S0E1 is a
+/// special movie, not S01E01).
+///
+/// It intentionally does not key on a title: the origin returns only the
+/// profile(s) for the requested base item id, so the profile is already pinned.
+/// `movie` entries get season/episode 0 (movie matcher, year guard) and force
+/// the movie branch even though the request's `item_type` is `series`; `series`
+/// entries keep the original requested season/episode for series matching.
+fn policy_episode_plan<'a>(
+    policy: &'a crate::match_policy::MatchPolicy,
+    requested_season: i32,
+    requested_episode: i32,
+    route_year: &str,
+) -> Option<PolicyEpisodePlan<'a>> {
+    let (profile_year, entry) = policy.episode_alias_lookup(requested_season, requested_episode)?;
+    let year = if profile_year > 0 {
+        profile_year.to_string()
+    } else {
+        route_year.to_string()
+    };
+    let force_movie = entry.media_type == "movie";
+    Some(PolicyEpisodePlan {
+        aliases: &entry.aliases,
+        media_type: &entry.media_type,
+        year,
+        season: if force_movie { 0 } else { requested_season },
+        episode: if force_movie { 0 } else { requested_episode },
+        force_movie,
+    })
+}
+
+/// Per-episode alias branch: the policy pinned this `(season, episode)` to a
+/// different title/media type. Search the origin `/stream-files` with the alias
+/// and its policy `media_type`, then build through the normal shared tail (same
+/// stream format/filters/sorting), returning under the ORIGINAL item id.
+///
+/// This function is terminal: when an episode entry matched, an empty alias
+/// answer must NOT fall through to the normal season/episode substitution (that
+/// would show the wrong episode, e.g. Harry Potter S01E01 for a S0E1 special).
+#[allow(clippy::too_many_arguments)]
+async fn build_policy_episode_alias_streams(
+    ctx: &ReqCtx,
+    item_type: &str,
+    item_id: &str,
+    episode_media_id: &str,
+    plan: &PolicyEpisodePlan<'_>,
+    upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    policy: &crate::match_policy::MatchPolicy,
+) -> Response {
+    let mut last_alias: Option<&str> = None;
+    for alias in plan
+        .aliases
+        .iter()
+        .take(MAX_POLICY_EPISODE_ALIAS_SEARCHES)
+    {
+        last_alias = Some(alias.as_str());
+        // The alias is the title keyword; the media type is the policy's
+        // ("movie" for the special even though the request item_type is series).
+        // No id: the original id resolves the SERIES, not the special film.
+        let (_, _, files) =
+            crate::wp_data::stream_files_by_title(plan.media_type, alias, &plan.year, "").await;
+        if files.is_empty() {
+            continue;
+        }
+        log(
+            "stream: policy episode alias matched",
+            &serde_json::json!({
+                "item_id": item_id, "alias": alias, "media_type": plan.media_type,
+                "year": plan.year, "files": files.len(),
+                "season": plan.season, "episode": plan.episode,
+            }),
+        );
+        return build_streams_from_files(
+            ctx,
+            item_type,
+            item_id,
+            alias,
+            &plan.year,
+            "",
+            episode_media_id,
+            files,
+            plan.season,
+            plan.episode,
+            upstream,
+            policy,
+            plan.force_movie,
+        )
+        .await;
+    }
+    // The episode entry matched but no alias produced candidate rows: return an
+    // empty list for the ALIAS (with the original item id), never the normal
+    // season/episode list. `build_streams_from_files` still emits the normal
+    // "No Streams Found" card / upstream items.
+    log(
+        "stream: policy episode alias answered no files",
+        &serde_json::json!({
+            "item_id": item_id, "alias": last_alias, "media_type": plan.media_type,
+            "year": plan.year, "season": plan.season, "episode": plan.episode,
+        }),
+    );
+    build_streams_from_files(
+        ctx,
+        item_type,
+        item_id,
+        last_alias.unwrap_or(""),
+        &plan.year,
+        "",
+        episode_media_id,
+        Vec::new(),
+        plan.season,
+        plan.episode,
+        upstream,
+        policy,
+        plan.force_movie,
+    )
+    .await
 }
 
 /// Result of [`resolve_episode_files()`] — `title`/`year` may have been adopted
@@ -4128,6 +4282,25 @@ async fn handle_external_stream(
     policy: &crate::match_policy::MatchPolicy,
 ) -> Option<Response> {
     let (prefix, value, mut season, mut episode) = parse_external_id(item_id)?;
+    // PER-EPISODE POLICY: a policy entry for the EXACT requested (season,
+    // episode) replaces the normal effective-season mapping (S0E1 → S01E01).
+    // Branch before any identity/title lookup and never fall through: the
+    // alias search uses the policy's media type (movie for a series' special)
+    // and the result is still returned under this original series item id.
+    if let Some(plan) = policy_episode_plan(policy, season, episode, "") {
+        return Some(
+            build_policy_episode_alias_streams(
+                ctx,
+                item_type,
+                item_id,
+                "",
+                &plan,
+                upstream,
+                policy,
+            )
+            .await,
+        );
+    }
     // LOCAL IDENTITY MEMORY, before ANY origin call (`ext_meta_<id>.json`,
     // backend.php:3062). A hit replaces both the `media_ids_idx` index read and
     // the upstream meta call, so an id this server already self-discovered opens
@@ -4285,6 +4458,7 @@ async fn handle_external_stream(
                         episode,
                         upstream,
                         policy,
+                        false,
                     )
                     .await,
                 );
@@ -4639,6 +4813,7 @@ async fn handle_external_stream(
             eff_episode,
             upstream,
             policy,
+            false,
         )
         .await,
     )
@@ -5025,8 +5200,13 @@ async fn build_streams_from_files(
     episode: i32,
     upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
     policy: &crate::match_policy::MatchPolicy,
+    force_movie: bool,
 ) -> Response {
-    let is_series = item_type == "series" || season > 0 || episode > 0;
+    // `force_movie` is set by a per-episode policy entry with media_type
+    // "movie": the special is a film, so use the movie matcher/year guard and
+    // season/episode 0 semantics while the stream is still returned under the
+    // ORIGINAL series item id (and cached under its normal key).
+    let is_series = !force_movie && (item_type == "series" || season > 0 || episode > 0);
     // Verified episode names (`fd_upstream_episode_names`) let the matcher
     // reject a file that names ANOTHER show's episode after this episode's
     // marker — the sibling-work case. It is looked up once per stream request,
@@ -8495,9 +8675,11 @@ async fn extra_episode_videos(
     if title.trim().is_empty() || (gaps.is_empty() && ceiling.is_none()) {
         return Vec::new();
     }
-    // The same origin policy snapshot as `/stream`; the revision is part of the
+    // The same per-item origin policy snapshot `/stream/meta` uses for this post
+    // (keyed by its base post id); the per-item content revision is part of the
     // gap-fill cache key so a new policy cannot hide behind an old video list.
-    let policy = crate::match_policy::snapshot().await;
+    let policy =
+        crate::match_policy::snapshot_for(&format!("pm:post:{}", post_id)).await;
 
     let ckey = format!("{post_id}|{title}|{year}|policy-{}", policy.revision);
     if let Some(hit) = crate::cache::get("series_extra", &ckey) {
@@ -14025,5 +14207,91 @@ mod tests {
             0,
             &crate::match_policy::MatchPolicy::default()
         ));
+    }
+
+    #[test]
+    fn policy_episode_plan_replaces_s0e1_series_substitution_with_movie_alias() {
+        let policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "revision": 99,
+                "profiles": [{
+                    "title": "Harry Potter",
+                    "year": 2026,
+                    "aliases": ["Harry Potter and the Philosopher's Stone"],
+                    "episodes": [{
+                        "season": 0,
+                        "episode": 1,
+                        "media_type": "movie",
+                        "aliases": ["Finding Harry: The Craft Behind the Magic"]
+                    }]
+                }]
+            }"#,
+        )
+        .expect("valid policy");
+        // S0E1 would normally be substituted to S01E01 by effective_season_episode.
+        assert_eq!(effective_season_episode(true, 0, 1), (1, 1));
+        let plan = policy_episode_plan(&policy, 0, 1, "").expect("S0E1 plan");
+        assert!(plan.force_movie);
+        assert_eq!(plan.media_type, "movie");
+        assert_eq!(
+            plan.aliases.to_vec(),
+            vec!["Finding Harry: The Craft Behind the Magic".to_string()]
+        );
+        assert_eq!(plan.year, "2026");
+        assert_eq!((plan.season, plan.episode), (0, 0));
+        // S1E1 has no entry: the normal substitution/behavior stays as before.
+        assert!(policy_episode_plan(&policy, 1, 1, "2026").is_none());
+        // An empty/legacy policy never produces an episode plan.
+        assert!(
+            policy_episode_plan(&crate::match_policy::MatchPolicy::default(), 0, 1, "2026")
+                .is_none()
+        );
+
+        // The special's file has NO S0E1/episode marker: it only matches through
+        // the MOVIE matcher against the episode alias (lookup + matcher).
+        let file = "Finding.Harry.The.Craft.Behind.the.Magic.2026.1080p.AMZN.WEB.mkv";
+        assert!(crate::matcher::movie_file_matches_title_with_policy(
+            file,
+            &plan.aliases[0],
+            &plan.year,
+            "",
+            "",
+            &policy,
+        ));
+        // The old series path/canonical title must not claim the special.
+        assert!(!crate::matcher::series_file_matches_title_with_policy(
+            file,
+            "Harry Potter",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy,
+        ));
+
+        // media_type "series" keeps the original requested season/episode and
+        // does not force the movie branch.
+        let series_policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "profiles": [{
+                    "title": "Show",
+                    "year": 0,
+                    "episodes": [
+                        {"season": 2, "episode": 3, "media_type": "series", "aliases": ["Alternate Show"]}
+                    ]
+                }]
+            }"#,
+        )
+        .expect("valid policy");
+        let sp = policy_episode_plan(&series_policy, 2, 3, "2026").expect("series plan");
+        assert!(!sp.force_movie);
+        assert_eq!(sp.media_type, "series");
+        assert_eq!((sp.season, sp.episode), (2, 3));
+        assert_eq!(sp.year, "2026", "profile year 0 falls back to the route year");
+        assert_eq!(sp.aliases.to_vec(), vec!["Alternate Show".to_string()]);
     }
 }

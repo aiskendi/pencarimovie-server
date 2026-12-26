@@ -1,6 +1,8 @@
 //! Origin-owned, editable matching policy — client side.
 //!
-//! `GET {wp_api_base}/client-policy` returns one versioned snapshot:
+//! `GET {wp_api_base}/client-policy?id=<base item id>` returns the versioned
+//! snapshot for ONE item (the origin returns only that item's profile(s);
+//! `release_groups` are small and global):
 //!
 //! ```json
 //! {
@@ -8,30 +10,43 @@
 //!   "revision": 7,
 //!   "release_groups": ["SomeGroup"],
 //!   "profiles": [
-//!     {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
+//!     {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"],
+//!      "episodes": [
+//!        {"season": 0, "episode": 1, "media_type": "movie",
+//!         "aliases": ["Finding Harry: The Craft Behind the Magic"]}
+//!      ]}
 //!   ]
 //! }
 //! ```
 //!
 //! The origin owns the editable data; this module only validates it, keeps the
-//! last-known-good snapshot, and exposes PURE lookups. Nothing here reads the
-//! network except [`snapshot()`] / [`refresh()`], so tests never need HTTP.
+//! last-known-good snapshot PER ITEM KEY, and exposes PURE lookups. Nothing
+//! here reads the network except the `snapshot*` functions, so tests never need
+//! HTTP.
 //!
 //! Rules that keep the policy additive:
 //!
 //! * an empty policy (schema 1, revision 0, no groups, no profiles) is the
 //!   fresh-install default and changes no matcher decision;
 //! * a failed fetch (404, transport error, malformed JSON, bad schema) keeps
-//!   the previous snapshot, so an endpoint that does not exist yet is harmless;
-//! * one [`snapshot()`] per `/stream` request fixes the revision used for the
+//!   that key's previous snapshot, so an endpoint that does not exist yet is
+//!   harmless;
+//! * one `snapshot_for()` per `/stream` request fixes the revision used for the
 //!   response cache key and every match/search in that request (no mixing).
+//!   The revision is a content hash for THAT item, so editing one title never
+//!   invalidates another title's cached list;
+//! * the map of item keys is capped (LRU eviction) so per-item snapshots can
+//!   never grow without bound.
 //!
-//! The only background work is a TTL refresh (300 s) kicked off by a stream
-//! request; the request itself never waits on it. Nothing is logged per
-//! request: log lines are written for state transitions only (absent → active,
-//! revision N → N+1, active → unavailable).
+//! A key's FIRST fetch (fresh install or after LRU eviction) is awaited by the
+//! request, bounded by [`FETCH_TIMEOUT`] (3 s) and single-flighted across
+//! concurrent cold callers, so an episode-pinned special never answers from
+//! the empty revision-0 default. TTL refreshes (300 s) after a successful load
+//! stay background/non-blocking and keep the last-known-good snapshot. Nothing
+//! is logged per request: log lines are written for state transitions only
+//! (absent → active, revision N → N+1, active → unavailable).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +62,10 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_RELEASE_GROUPS: usize = 64;
 pub const MAX_PROFILES: usize = 512;
 pub const MAX_ALIASES_PER_PROFILE: usize = 32;
+pub const MAX_EPISODES_PER_PROFILE: usize = 64;
+pub const MAX_ALIASES_PER_EPISODE: usize = 32;
+/// Cap on the per-item snapshot map; least-recently-used keys are evicted.
+pub const MAX_POLICY_KEYS: usize = 64;
 
 /// One canonical catalogue title and the extra spellings origin knows for it.
 ///
@@ -57,6 +76,27 @@ pub const MAX_ALIASES_PER_PROFILE: usize = 32;
 pub struct MatchProfile {
     pub title: String,
     pub year: i32,
+    pub aliases: Vec<String>,
+    /// Per-episode overrides. Missing on schema-1 payloads from before v2, so
+    /// the serde default keeps every older payload valid.
+    pub episodes: Vec<EpisodeAliases>,
+}
+
+/// A per-episode alias entry: for THIS requested (season, episode) the origin
+/// pins a different spelling — and possibly a different media type.
+///
+/// `media_type` is `"movie"` or `"series"`; a `movie` entry means the special
+/// is a film even though the client asked under a series item id, so the
+/// caller must use the movie matcher with season/episode zero semantics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EpisodeAliases {
+    /// `0` is allowed (Stremio specials are S0E1).
+    pub season: i32,
+    /// Must be >= 1.
+    pub episode: i32,
+    /// `"movie"` or `"series"`.
+    pub media_type: String,
     pub aliases: Vec<String>,
 }
 
@@ -136,12 +176,31 @@ impl MatchPolicy {
                     profile.aliases.len()
                 ));
             }
+            if profile.episodes.len() > MAX_EPISODES_PER_PROFILE {
+                return Err(format!(
+                    "client-policy profiles[{i}] has {} episodes (max {MAX_EPISODES_PER_PROFILE})",
+                    profile.episodes.len()
+                ));
+            }
+            for (j, episode) in profile.episodes.iter().enumerate() {
+                if episode.aliases.len() > MAX_ALIASES_PER_EPISODE {
+                    return Err(format!(
+                        "client-policy profiles[{i}].episodes[{j}] has {} aliases (max {MAX_ALIASES_PER_EPISODE})",
+                        episode.aliases.len()
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
     /// Trim, drop empties, dedupe (case-insensitively) and drop aliases that
     /// add nothing over the title they belong to.
+    ///
+    /// Episode entries are normalized too: `media_type` is lowercased and must
+    /// be `movie` or `series`; `season` must be >= 0 and `episode` >= 1; empty
+    /// or invalid entries are DROPPED (one bad optional entry must not throw
+    /// away the rest of the item's policy); aliases are trimmed/deduped.
     fn normalized(self) -> MatchPolicy {
         let mut groups: Vec<String> = Vec::new();
         let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -173,10 +232,44 @@ impl MatchPolicy {
                 }
                 aliases.push(a.to_string());
             }
+            let mut episodes: Vec<EpisodeAliases> = Vec::new();
+            for episode in profile.episodes {
+                let media_type = episode.media_type.trim().to_ascii_lowercase();
+                if episode.season < 0
+                    || episode.episode < 1
+                    || !matches!(media_type.as_str(), "movie" | "series")
+                {
+                    continue;
+                }
+                let mut episode_aliases: Vec<String> = Vec::new();
+                let mut seen_episode_aliases: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for alias in episode.aliases {
+                    let a = alias.trim();
+                    if a.is_empty() {
+                        continue;
+                    }
+                    let key = title_lookup_key(a);
+                    if key.is_empty() || !seen_episode_aliases.insert(key) {
+                        continue;
+                    }
+                    episode_aliases.push(a.to_string());
+                }
+                if episode_aliases.is_empty() {
+                    continue;
+                }
+                episodes.push(EpisodeAliases {
+                    season: episode.season,
+                    episode: episode.episode,
+                    media_type,
+                    aliases: episode_aliases,
+                });
+            }
             profiles.push(MatchProfile {
                 title: title.to_string(),
                 year: profile.year.max(0),
                 aliases,
+                episodes,
             });
         }
         MatchPolicy {
@@ -221,6 +314,35 @@ impl MatchPolicy {
             }
         }
         out
+    }
+
+    /// Episode-alias entries matching the requested `(season, episode)`.
+    ///
+    /// Deliberately does NOT compare the profile title: the origin only returns
+    /// the profile(s) for the requested base item id, so the per-item profile
+    /// is already pinned. `season == 0` is a real season (Stremio specials).
+    pub fn episode_aliases_for(&self, season: i32, episode: i32) -> Vec<&EpisodeAliases> {
+        self.profiles
+            .iter()
+            .flat_map(|profile| profile.episodes.iter())
+            .filter(|entry| entry.season == season && entry.episode == episode)
+            .collect()
+    }
+
+    /// First matching episode entry plus the owning profile's `year` (0 = any
+    /// year, so the caller falls back to the item's own year).
+    pub fn episode_alias_lookup(
+        &self,
+        season: i32,
+        episode: i32,
+    ) -> Option<(i32, &EpisodeAliases)> {
+        self.profiles.iter().find_map(|profile| {
+            profile
+                .episodes
+                .iter()
+                .find(|entry| entry.season == season && entry.episode == episode)
+                .map(|entry| (profile.year, entry))
+        })
     }
 }
 
@@ -364,7 +486,7 @@ pub fn strip_release_group_prefix<'a>(file_title: &'a str, release_groups: &[Str
     current
 }
 
-/* ── process snapshot (TTL refresh + last-known-good) ─────────────────────── */
+/* ── per-item snapshots (TTL refresh + last-known-good, bounded LRU) ──────── */
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
@@ -379,32 +501,56 @@ struct PolicyState {
     active: Arc<MatchPolicy>,
     last_attempt: Option<Instant>,
     outcome: Outcome,
+    last_used: u64,
+    refreshing: bool,
+    /// True once a valid policy payload has loaded at least once. Sticky across
+    /// a later failed TTL refresh (the active Arc is then last-known-good).
+    has_snapshot: bool,
 }
 
-fn state_cell() -> &'static Mutex<PolicyState> {
-    static CELL: OnceLock<Mutex<PolicyState>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Mutex::new(PolicyState {
+impl PolicyState {
+    fn new(last_used: u64) -> Self {
+        Self {
             active: Arc::new(MatchPolicy::default()),
             last_attempt: None,
             outcome: Outcome::Never,
+            last_used,
+            refreshing: false,
+            has_snapshot: false,
+        }
+    }
+}
+
+struct PolicyCache {
+    keys: HashMap<String, PolicyState>,
+    tick: u64,
+}
+
+fn cache_cell() -> &'static Mutex<PolicyCache> {
+    static CELL: OnceLock<Mutex<PolicyCache>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Mutex::new(PolicyCache {
+            keys: HashMap::new(),
+            tick: 0,
         })
     })
 }
 
-fn lock_state() -> std::sync::MutexGuard<'static, PolicyState> {
-    state_cell().lock().unwrap_or_else(|e| e.into_inner())
+fn lock_cache() -> std::sync::MutexGuard<'static, PolicyCache> {
+    cache_cell().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Serializes background policy fetches. The double-check under it keeps one
+/// in-flight fetch per key; different keys also share this small bound so a
+/// burst of cold items cannot avalanche the origin.
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// One background refresh task at a time: `refresh_if_due()`'s lock + re-check
-/// still coalesce concurrent attempts into a single origin fetch.
-static REFRESH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
-/// The currently active snapshot WITHOUT a refresh attempt. Cheap; used by
-/// code that already holds a request snapshot or runs outside a stream request.
-pub fn active() -> Arc<MatchPolicy> {
-    lock_state().active.clone()
+/// The stable base item key used for the per-item policy: a trailing `:S:E` is
+/// stripped (`tt13918446:0:1` → `tt13918446`, `pm:post:9000012553:0:1` →
+/// `pm:post:9000012553`, `tmdb:224377:1:1` → `tmdb:224377`). Every episode of
+/// one item therefore shares a single snapshot and a single policy fetch.
+pub fn policy_item_key(item_id: &str) -> String {
+    crate::upstream::strip_episode_suffix(item_id)
 }
 
 fn refresh_due(state: &PolicyState) -> bool {
@@ -414,83 +560,256 @@ fn refresh_due(state: &PolicyState) -> bool {
     }
 }
 
-/// Take ONE snapshot for a request WITHOUT waiting on origin.
-///
-/// Returns the currently active `Arc` immediately; when the TTL elapsed it
-/// only kicks off a background [`refresh_if_due()`] (single-flight through the
-/// same lock + re-check). A slow or absent `/client-policy` therefore adds no
-/// latency to a stream request — the next request sees the new revision. The
-/// caller must use the returned `Arc` for the cache key and every decision of
-/// that request; a newer revision published meanwhile only affects later
-/// requests.
-pub async fn snapshot() -> Arc<MatchPolicy> {
-    if refresh_due(&lock_state()) && !REFRESH_SCHEDULED.swap(true, Ordering::AcqRel) {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async {
-                    refresh_if_due().await;
-                    REFRESH_SCHEDULED.store(false, Ordering::Release);
-                });
-            }
-            Err(_) => {
-                // No Tokio runtime to host the background task: do not block;
-                // the next request with a runtime will retry the refresh.
-                REFRESH_SCHEDULED.store(false, Ordering::Release);
-            }
-        }
-    }
-    active()
+/// How one snapshot lookup should load/refresh its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDecision {
+    /// TTL still fresh: return the active snapshot, no fetch.
+    Fresh,
+    /// No policy has ever loaded for this key and the first attempt is due:
+    /// the caller MUST wait for the refresh, because the empty revision-0
+    /// default could pick the wrong normal season substitution (a special
+    /// movie pinned by an episode alias would become S01E01).
+    AwaitCold,
+    /// Last-known-good exists and its TTL elapsed: refresh in the background
+    /// and return the active snapshot immediately.
+    Background,
 }
 
-/// Attempt a refresh if the TTL elapsed. Exposed for callers that only want to
-/// make the snapshot current without consuming it (e.g. background warm-up).
-pub async fn refresh_if_due() {
-    if !refresh_due(&lock_state()) {
-        return;
+/// Pure cold/warm decision used by [`snapshot_for_key()`].
+fn snapshot_decision(due: bool, has_snapshot: bool) -> SnapshotDecision {
+    if !due {
+        SnapshotDecision::Fresh
+    } else if has_snapshot {
+        SnapshotDecision::Background
+    } else {
+        SnapshotDecision::AwaitCold
     }
-    let _guard = REFRESH_LOCK.lock().await;
-    // Re-check after waiting: another request may have refreshed while we
-    // waited for the single-flight lock.
-    if !refresh_due(&lock_state()) {
-        return;
-    }
-    let fetched = fetch_remote().await;
-    let now = Instant::now();
-    let mut state = lock_state();
-    state.last_attempt = Some(now);
-    match fetched {
-        FetchResult::Policy(policy) => {
-            let new_revision = policy.revision;
-            let previous_revision = state.active.revision;
-            let was_active = state.outcome == Outcome::Active;
-            state.active = Arc::new(policy);
-            state.outcome = Outcome::Active;
-            if !was_active || new_revision != previous_revision {
-                crate::log::log(
-                    "origin match policy active",
-                    &serde_json::json!({
-                        "revision": new_revision,
-                        "previous_revision": previous_revision,
-                        "profiles": state.active.profiles.len(),
-                        "release_groups": state.active.release_groups.len(),
-                    }),
-                );
+}
+
+/// Wakes callers waiting on a cold key's first fetch. A watch channel is used
+/// instead of a bare `Notify` so a completion that happens between the state
+/// check and the wait cannot be missed.
+fn refresh_done_sender() -> &'static tokio::sync::watch::Sender<u64> {
+    static DONE: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    DONE.get_or_init(|| tokio::sync::watch::channel(0u64).0)
+}
+
+/// The currently active snapshot for `key` WITHOUT a refresh attempt. Cheap;
+/// used by code that already holds a request snapshot or runs outside a request.
+pub fn active_for_key(key: &str) -> Arc<MatchPolicy> {
+    lock_cache()
+        .keys
+        .get(key)
+        .map(|state| state.active.clone())
+        .unwrap_or_else(|| Arc::new(MatchPolicy::default()))
+}
+
+/// Compatibility alias for callers that have no item key (the empty-key slot).
+#[allow(dead_code)]
+pub fn active() -> Arc<MatchPolicy> {
+    active_for_key("")
+}
+
+/// Take ONE snapshot for a request.
+///
+/// `item_id` may carry a trailing `:S:E`; the fetch is keyed by its base id
+/// ([`policy_item_key()`]) so every episode of the same item shares one
+/// snapshot and one policy fetch.
+///
+/// * **Cold key (no successful snapshot yet — fresh or evicted):** the first
+///   fetch is AWAITED, bounded by [`FETCH_TIMEOUT`] (3 s). The empty revision-0
+///   default is never returned for a cold key while its first fetch is in
+///   flight, so a policy-pinned special cannot fall back to the wrong normal
+///   season substitution. Concurrent cold callers wait on the same fetch.
+/// * **Warm key (has a last-known-good snapshot):** returns the active `Arc`
+///   immediately and, when its TTL elapsed, only schedules a background
+///   refresh (single-flight per key through [`REFRESH_LOCK`] + re-check), so
+///   TTL refreshes add no latency and a failed refresh keeps last-known-good.
+///
+/// The caller must use the returned `Arc` for the cache key and every decision
+/// of that request; a newer revision published meanwhile only affects later
+/// requests. The per-item revision is a content hash, so one title's edit never
+/// invalidates another title's cached list.
+pub async fn snapshot_for(item_id: &str) -> Arc<MatchPolicy> {
+    snapshot_for_key(item_id).await
+}
+
+/// [`snapshot_for()`] for a base item key. Normalisation ([`policy_item_key()`])
+/// is idempotent, so passing an item id with a trailing `:S:E` is also safe.
+pub async fn snapshot_for_key(key: &str) -> Arc<MatchPolicy> {
+    let key = policy_item_key(key);
+    loop {
+        let mut schedule = false;
+        let mut wait_cold = false;
+        let active = {
+            let mut cache = lock_cache();
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if !cache.keys.contains_key(&key) && cache.keys.len() >= MAX_POLICY_KEYS {
+                // LRU eviction BEFORE insertion: a burst of distinct ids can never
+                // grow the map past the cap.
+                if let Some(oldest) = cache
+                    .keys
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.keys.remove(&oldest);
+                }
+            }
+            let entry = cache
+                .keys
+                .entry(key.clone())
+                .or_insert_with(|| PolicyState::new(tick));
+            entry.last_used = tick;
+            let due = refresh_due(entry);
+            match snapshot_decision(due, entry.has_snapshot) {
+                SnapshotDecision::Fresh => entry.active.clone(),
+                SnapshotDecision::Background => {
+                    let active = entry.active.clone();
+                    if !entry.refreshing {
+                        entry.refreshing = true;
+                        schedule = true;
+                    }
+                    active
+                }
+                SnapshotDecision::AwaitCold => {
+                    wait_cold = true;
+                    if !entry.refreshing {
+                        entry.refreshing = true;
+                        schedule = true;
+                    }
+                    entry.active.clone()
+                }
+            }
+        };
+        if schedule {
+            let spawned = schedule_refresh(key.clone());
+            if !spawned && wait_cold {
+                // No Tokio runtime to run/await the refresh: keep the old
+                // non-blocking fallback rather than spinning.
+                return active;
             }
         }
-        FetchResult::Unavailable(label) => {
-            let changed = state.outcome != Outcome::Unavailable(label.clone());
-            state.outcome = Outcome::Unavailable(label.clone());
-            if changed {
-                crate::log::log(
-                    "origin match policy unavailable - keeping last-known-good",
-                    &serde_json::json!({
-                        "why": label,
-                        "active_revision": state.active.revision,
-                    }),
-                );
+        if !wait_cold {
+            return active;
+        }
+        // Cold key: never return the empty default while the first fetch is
+        // still in flight. Wait for its completion (success OR failure) and
+        // re-evaluate: success returns the new policy, failure returns the
+        // empty default as the fallback.
+        let mut done = refresh_done_sender().subscribe();
+        let still_refreshing = {
+            let cache = lock_cache();
+            cache.keys.get(&key).map(|state| state.refreshing).unwrap_or(false)
+        };
+        if !still_refreshing {
+            // Completed already (or the key was evicted): re-evaluate.
+            continue;
+        }
+        let _ = done.changed().await;
+    }
+}
+
+/// Compatibility shim for callers without an item key (empty-key slot).
+#[allow(dead_code)]
+pub async fn snapshot() -> Arc<MatchPolicy> {
+    snapshot_for_key("").await
+}
+
+/// Spawn the single refresh task for `key`. Returns false when there is no
+/// Tokio runtime to host it (the refreshing flag is then cleared).
+fn schedule_refresh(key: String) -> bool {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(async move {
+                refresh_key_if_due(&key).await;
+            });
+            true
+        }
+        Err(_) => {
+            // No Tokio runtime to host the background task: do not block; the
+            // next request with a runtime will retry the refresh.
+            let mut cache = lock_cache();
+            if let Some(state) = cache.keys.get_mut(&key) {
+                state.refreshing = false;
+            }
+            false
+        }
+    }
+}
+
+/// Attempt a refresh of ONE key if its TTL elapsed. Runs as a spawned task
+/// (never inline on the request future, so a cancelled request cannot leave a
+/// key stuck); [`REFRESH_LOCK`] + the re-check coalesce duplicate schedules.
+/// Always clears `refreshing` for a key that still exists and then wakes cold
+/// waiters — whether the fetch succeeded, failed, or was skipped.
+async fn refresh_key_if_due(key: &str) {
+    {
+        let _guard = REFRESH_LOCK.lock().await;
+        let need_fetch = {
+            let cache = lock_cache();
+            match cache.keys.get(key) {
+                Some(state) => refresh_due(state),
+                None => false, // evicted before this task ran
+            }
+        };
+        if need_fetch {
+            let fetched = fetch_remote(key).await;
+            let now = Instant::now();
+            let mut cache = lock_cache();
+            // Evicted while the fetch was in flight: do not resurrect it.
+            if let Some(state) = cache.keys.get_mut(key) {
+                state.refreshing = false;
+                state.last_attempt = Some(now);
+                match fetched {
+                    FetchResult::Policy(policy) => {
+                        let new_revision = policy.revision;
+                        let previous_revision = state.active.revision;
+                        let was_active = state.outcome == Outcome::Active;
+                        state.active = Arc::new(policy);
+                        state.outcome = Outcome::Active;
+                        state.has_snapshot = true;
+                        if !was_active || new_revision != previous_revision {
+                            crate::log::log(
+                                "origin match policy active",
+                                &serde_json::json!({
+                                    "item_key": key,
+                                    "revision": new_revision,
+                                    "previous_revision": previous_revision,
+                                    "profiles": state.active.profiles.len(),
+                                    "release_groups": state.active.release_groups.len(),
+                                }),
+                            );
+                        }
+                    }
+                    FetchResult::Unavailable(label) => {
+                        let changed = state.outcome != Outcome::Unavailable(label.clone());
+                        state.outcome = Outcome::Unavailable(label.clone());
+                        if changed {
+                            crate::log::log(
+                                "origin match policy unavailable - keeping last-known-good",
+                                &serde_json::json!({
+                                    "item_key": key,
+                                    "why": label,
+                                    "active_revision": state.active.revision,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut cache = lock_cache();
+            if let Some(state) = cache.keys.get_mut(key) {
+                state.refreshing = false;
             }
         }
     }
+    // Wake every cold-key waiter; each re-checks its own key's state.
+    let _ = refresh_done_sender().send_modify(|version| {
+        *version = version.wrapping_add(1);
+    });
 }
 
 enum FetchResult {
@@ -500,10 +819,14 @@ enum FetchResult {
     Unavailable(String),
 }
 
-async fn fetch_remote() -> FetchResult {
+async fn fetch_remote(key: &str) -> FetchResult {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("id", key)
+        .finish();
     let url = format!(
-        "{}/client-policy",
-        crate::config::wp_api_base().trim_end_matches('/')
+        "{}/client-policy?{}",
+        crate::config::wp_api_base().trim_end_matches('/'),
+        query
     );
     // ONE deadline covers connect + headers + body. Splitting `send` and
     // `bytes` into two `timeout(FETCH_TIMEOUT, …)` calls doubled the worst
@@ -518,8 +841,8 @@ async fn fetch_remote() -> FetchResult {
             .map_err(|_| "transport error".to_string())?;
         let status = response.status().as_u16();
         if status == 404 {
-            // Expected until the origin ships the endpoint: keep the previous
-            // snapshot (empty revision 0 on a fresh install) and stay quiet.
+            // Expected until the origin ships the endpoint: keep this key's
+            // previous snapshot (empty revision 0 on a fresh install).
             return Err("absent: HTTP 404".to_string());
         }
         if !response.status().is_success() {
@@ -720,5 +1043,148 @@ mod tests {
             strip_release_group_prefix("Unknown.GroupA.Yunchus.Vengeance.2026.mkv", &groups),
             "Unknown.GroupA.Yunchus.Vengeance.2026.mkv"
         );
+    }
+
+    #[test]
+    fn episode_aliases_parse_and_lookup_without_a_title_key() {
+        let p = policy_from(
+            r#"{
+                "schema": 1,
+                "revision": 42,
+                "profiles": [{
+                    "title": "Harry Potter",
+                    "year": 2026,
+                    "aliases": ["Harry Potter and the Sorcerer's Stone"],
+                    "episodes": [
+                        {"season": 0, "episode": 1, "media_type": "movie",
+                         "aliases": ["Finding Harry: The Craft Behind the Magic"]},
+                        {"season": 1, "episode": 1, "media_type": "series",
+                         "aliases": ["HP S1"]}
+                    ]
+                }]
+            }"#,
+        );
+        assert_eq!(p.profiles[0].episodes.len(), 2);
+        let entries = p.episode_aliases_for(0, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].media_type, "movie");
+        assert_eq!(
+            entries[0].aliases,
+            vec!["Finding Harry: The Craft Behind the Magic"]
+        );
+        let (year, entry) = p.episode_alias_lookup(0, 1).expect("S0E1 entry");
+        assert_eq!(year, 2026);
+        assert_eq!(entry.media_type, "movie");
+        // Different season/episode are not overridden.
+        assert!(p.episode_aliases_for(0, 2).is_empty());
+        let s1 = p.episode_aliases_for(1, 1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].media_type, "series");
+        assert_eq!(s1[0].aliases, vec!["HP S1"]);
+        // No title-key requirement: the lookup is purely per-item (season, episode).
+        assert!(p.episode_alias_lookup(2, 3).is_none());
+    }
+
+    #[test]
+    fn old_payload_without_episodes_still_parses() {
+        let p = policy_from(
+            r#"{"schema": 1, "profiles": [{"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}]}"#,
+        );
+        assert!(p.profiles[0].episodes.is_empty());
+        assert!(p.episode_aliases_for(0, 1).is_empty());
+        assert!(p.episode_alias_lookup(0, 1).is_none());
+    }
+
+    #[test]
+    fn episode_entries_are_normalized_and_invalid_entries_dropped() {
+        let p = policy_from(
+            r#"{
+                "schema": 1,
+                "profiles": [{
+                    "title": "Show",
+                    "episodes": [
+                        {"season": -1, "episode": 1, "media_type": "movie", "aliases": ["Bad Season"]},
+                        {"season": 0, "episode": 0, "media_type": "movie", "aliases": ["Bad Episode"]},
+                        {"season": 0, "episode": 1, "media_type": "anime", "aliases": ["Bad Type"]},
+                        {"season": 0, "episode": 2, "media_type": "movie", "aliases": []},
+                        {"season": 0, "episode": 3, "media_type": " Movie ", "aliases": [" Good ", "good", ""]},
+                        {"season": 1, "episode": 2, "media_type": "SERIES", "aliases": ["Other"]}
+                    ]
+                }]
+            }"#,
+        );
+        let episodes = &p.profiles[0].episodes;
+        assert_eq!(episodes.len(), 2, "invalid episode entries must be dropped");
+        assert_eq!(episodes[0].season, 0);
+        assert_eq!(episodes[0].episode, 3);
+        assert_eq!(episodes[0].media_type, "movie");
+        assert_eq!(episodes[0].aliases, vec!["Good"]);
+        assert_eq!(episodes[1].episode, 2);
+        assert_eq!(episodes[1].media_type, "series");
+        assert!(p.episode_aliases_for(0, 1).is_empty());
+        assert!(p.episode_aliases_for(0, 2).is_empty());
+    }
+
+    #[test]
+    fn oversized_episode_arrays_are_rejected() {
+        let aliases: Vec<String> = (0..=MAX_ALIASES_PER_EPISODE)
+            .map(|i| format!("Alias {i}"))
+            .collect();
+        let body = serde_json::json!({
+            "schema": 1,
+            "profiles": [{"title": "Show", "episodes": [
+                {"season": 0, "episode": 1, "media_type": "movie", "aliases": aliases}
+            ]}]
+        });
+        assert!(MatchPolicy::parse(body.to_string().as_bytes()).is_err());
+
+        let episodes: Vec<serde_json::Value> = (0..=MAX_EPISODES_PER_PROFILE)
+            .map(|i| {
+                serde_json::json!({
+                    "season": 0,
+                    "episode": i + 1,
+                    "media_type": "movie",
+                    "aliases": ["A"]
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "schema": 1,
+            "profiles": [{"title": "Show", "episodes": episodes}]
+        });
+        assert!(MatchPolicy::parse(body.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn policy_item_key_strips_only_a_trailing_season_episode_pair() {
+        assert_eq!(policy_item_key("tt13918446:0:1"), "tt13918446");
+        assert_eq!(
+            policy_item_key("pm:post:9000012553:0:1"),
+            "pm:post:9000012553"
+        );
+        assert_eq!(policy_item_key("tmdb:224377:1:1"), "tmdb:224377");
+        assert_eq!(policy_item_key("tvdb:433637:1:1"), "tvdb:433637");
+        assert_eq!(policy_item_key("tt13918446"), "tt13918446");
+        assert_eq!(policy_item_key("pm:post:9000012553"), "pm:post:9000012553");
+    }
+
+    #[test]
+    fn cold_key_awaits_first_policy_but_warm_ttl_refresh_is_background() {
+        // Fresh/evicted key: never serve the empty rev0 default before its
+        // first policy exists (the S0E1 special must not become S01E01).
+        assert_eq!(snapshot_decision(true, false), SnapshotDecision::AwaitCold);
+        // After a successful load: TTL refresh is background/non-blocking and
+        // the caller immediately uses last-known-good.
+        assert_eq!(snapshot_decision(true, true), SnapshotDecision::Background);
+        // Not due: return whatever is active (including the empty fallback
+        // after a failed first fetch); no fetch is started.
+        assert_eq!(snapshot_decision(false, false), SnapshotDecision::Fresh);
+        assert_eq!(snapshot_decision(false, true), SnapshotDecision::Fresh);
+        // A fresh PolicyState is cold; only a loaded one is warm.
+        assert!(!PolicyState::new(0).has_snapshot);
+        assert!(refresh_due(&PolicyState::new(0)), "a cold key is due at once");
+        let mut warm = PolicyState::new(0);
+        warm.has_snapshot = true;
+        assert!(warm.has_snapshot);
     }
 }

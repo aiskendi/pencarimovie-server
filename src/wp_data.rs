@@ -247,7 +247,21 @@ pub async fn fetch_stream_ajax_timeout(
 #[derive(Debug, Clone, Default)]
 pub struct WpFile {
     pub short_code: String,
+    /// The origin file name as originally uploaded/returned. This stays the
+    /// DISPLAY string (labels, descriptions) and the season/episode parser input.
     pub title: String,
+    /// Origin-normalized TITLE-match spelling: leading release-group / quality
+    /// prefixes removed while episode and quality markers are retained (e.g.
+    /// `DramaDaily.360p.Yunchus.Vengeance.2026.E09.IQ.mp4` →
+    /// `Yunchus.Vengeance.2026.E09.IQ.mp4`). Optional: absent on old origin/PHP
+    /// rows, and only present when the origin actually normalized the name.
+    /// Use [`WpFile::title_for_match()`] — never `title` — for the title
+    /// predicate; display/parse keep `title`.
+    pub match_title: Option<String>,
+    /// Leading release group the origin removed while building `match_title`
+    /// (e.g. `"DramaDaily"`). Optional diagnostic/matcher metadata; absent when
+    /// the origin did not normalize/report one.
+    pub release_group: Option<String>,
     pub caption: String,
     pub file_size: u64,
     pub mime: String,
@@ -278,6 +292,20 @@ pub struct WpFile {
     pub added_date: i64,
 }
 
+impl WpFile {
+    /// The name used for TITLE matching: the origin's normalized `match_title`
+    /// when present and non-empty, otherwise `title` exactly as before.
+    ///
+    /// Display, labels and season/episode parsing (`classify_season_episode`)
+    /// keep using `title`, not this.
+    pub fn title_for_match(&self) -> &str {
+        match self.match_title.as_deref() {
+            Some(t) if !t.trim().is_empty() => t,
+            _ => &self.title,
+        }
+    }
+}
+
 pub fn wp_file_from(v: &Value) -> Option<WpFile> {
     let short_code = v
         .get("short_code")
@@ -293,6 +321,20 @@ pub fn wp_file_from(v: &Value) -> Option<WpFile> {
         .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
         .unwrap_or("")
         .to_string();
+    // Optional origin-normalization metadata: absent on old origin/PHP rows.
+    // An empty/blank value is treated as absent so it falls back to `title`.
+    let match_title = v
+        .get("match_title")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let release_group = v
+        .get("release_group")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let caption = v
         .get("caption")
         .and_then(|x| x.as_str())
@@ -336,6 +378,8 @@ pub fn wp_file_from(v: &Value) -> Option<WpFile> {
     Some(WpFile {
         short_code,
         title,
+        match_title,
+        release_group,
         caption,
         file_size,
         mime,
@@ -1472,5 +1516,82 @@ mod tests {
         );
         assert!(ext_meta_cached(old_id).is_none());
         crate::cache::invalidate("ext_meta", old_id);
+    }
+
+    #[test]
+    fn wp_file_parses_optional_origin_match_fields_and_keeps_display_title() {
+        let row = serde_json::json!({
+            "short_code": "origin-norm-1",
+            "title": "DramaDaily.360p.Yunchus.Vengeance.2026.E09.IQ.mp4",
+            "match_title": "Yunchus.Vengeance.2026.E09.IQ.mp4",
+            "release_group": "DramaDaily",
+            "caption": "",
+            "season_num": 1,
+            "episode_num": 9
+        });
+        let f = wp_file_from(&row).expect("row parses");
+        // Original title is preserved verbatim for display/labels.
+        assert_eq!(
+            f.title,
+            "DramaDaily.360p.Yunchus.Vengeance.2026.E09.IQ.mp4"
+        );
+        assert_eq!(
+            f.match_title.as_deref(),
+            Some("Yunchus.Vengeance.2026.E09.IQ.mp4")
+        );
+        assert_eq!(f.release_group.as_deref(), Some("DramaDaily"));
+        // The matcher helper uses the normalized spelling; the display field
+        // is untouched.
+        assert_eq!(f.title_for_match(), "Yunchus.Vengeance.2026.E09.IQ.mp4");
+        assert_eq!(f.season_num, 1);
+        assert_eq!(f.episode_num, 9);
+
+        // JSON produced by PARSING the row back never loses the original title.
+        let row2 = serde_json::json!({
+            "short_code": "origin-norm-2",
+            "title": "LayarAsia.Yunchus.Vengeance.S01E22.720p.mp4",
+            "match_title": "Yunchus.Vengeance.S01E22.720p.mp4",
+            "release_group": "LayarAsia"
+        });
+        let f2 = wp_file_from(&row2).expect("row parses");
+        assert_eq!(f2.title, "LayarAsia.Yunchus.Vengeance.S01E22.720p.mp4");
+        assert_eq!(f2.title_for_match(), "Yunchus.Vengeance.S01E22.720p.mp4");
+        assert_eq!(f2.release_group.as_deref(), Some("LayarAsia"));
+    }
+
+    #[test]
+    fn wp_file_missing_or_empty_match_title_falls_back_to_title() {
+        // Old origin/PHP row: neither optional field exists.
+        let old = serde_json::json!({
+            "short_code": "old-row",
+            "title": "Yunchus.Vengeance.2026.E09.IQ.mp4"
+        });
+        let f = wp_file_from(&old).expect("row parses");
+        assert!(f.match_title.is_none());
+        assert!(f.release_group.is_none());
+        assert_eq!(f.title_for_match(), f.title);
+        assert_eq!(f.title_for_match(), "Yunchus.Vengeance.2026.E09.IQ.mp4");
+
+        // A blank optional field is the same as absent: exact old fallback.
+        let blank = serde_json::json!({
+            "short_code": "blank-row",
+            "title": "Yunchu's.Vengeance.2026.E09.mkv",
+            "match_title": "   ",
+            "release_group": ""
+        });
+        let b = wp_file_from(&blank).expect("row parses");
+        assert!(b.match_title.is_none());
+        assert!(b.release_group.is_none());
+        assert_eq!(b.title_for_match(), "Yunchu's.Vengeance.2026.E09.mkv");
+
+        // Manually constructed WpFile (Default) has None -> title fallback.
+        let manual = WpFile {
+            short_code: "manual".to_string(),
+            title: "Some.Title.mkv".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(manual.title_for_match(), "Some.Title.mkv");
+        assert!(manual.match_title.is_none());
+        assert!(manual.release_group.is_none());
     }
 }

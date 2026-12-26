@@ -3807,7 +3807,7 @@ fn add_episode_files(
             continue;
         }
         if !crate::matcher::series_file_matches_title_with_policy(
-            &f.title,
+            f.title_for_match(),
             series_title,
             season,
             episode,
@@ -4901,16 +4901,16 @@ fn candidates_cover_request(
         let season = season.max(1);
         files.iter().any(|f| {
             crate::matcher::series_file_matches_title_with_policy(
-                &f.title, title, season, episode, year, &f.caption, &[], &[], policy,
+                f.title_for_match(), title, season, episode, year, &f.caption, &[], &[], policy,
             ) || (!aka.trim().is_empty()
                 && crate::matcher::series_file_matches_title_with_policy(
-                    &f.title, aka, season, episode, year, &f.caption, &[], &[], policy,
+                    f.title_for_match(), aka, season, episode, year, &f.caption, &[], &[], policy,
                 ))
         })
     } else {
         files.iter().any(|f| {
             crate::matcher::movie_file_matches_title_with_policy(
-                &f.title, title, year, &f.caption, aka, policy,
+                f.title_for_match(), title, year, &f.caption, aka, policy,
             )
         })
     }
@@ -5030,7 +5030,7 @@ fn title_results_need_aka(
     if kind == "movie" {
         return !files.iter().any(|f| {
             crate::matcher::movie_file_matches_title_with_policy(
-                &f.title, title, year, &f.caption, aka, policy,
+                f.title_for_match(), title, year, &f.caption, aka, policy,
             )
         });
     }
@@ -5040,9 +5040,9 @@ fn title_results_need_aka(
     let season = season.max(1);
     !files.iter().any(|f| {
         crate::matcher::series_file_matches_title_with_policy(
-            &f.title, title, season, episode, year, &f.caption, &[], &[], policy,
+            f.title_for_match(), title, season, episode, year, &f.caption, &[], &[], policy,
         ) || crate::matcher::series_file_matches_title_with_policy(
-            &f.title, aka, season, episode, year, &f.caption, &[], &[], policy,
+            f.title_for_match(), aka, season, episode, year, &f.caption, &[], &[], policy,
         )
     })
 }
@@ -5232,7 +5232,7 @@ async fn build_streams_from_files(
         .filter(|f| {
             if is_series {
                 crate::matcher::series_file_matches_title_with_policy(
-                    &f.title,
+                    f.title_for_match(),
                     title,
                     season.max(1),
                     episode.max(1),
@@ -5244,7 +5244,7 @@ async fn build_streams_from_files(
                 )
             } else {
                 crate::matcher::movie_file_matches_title_with_policy(
-                    &f.title,
+                    f.title_for_match(),
                     title,
                     year,
                     &f.caption,
@@ -5262,7 +5262,7 @@ async fn build_streams_from_files(
             .iter()
             .filter(|f| {
                 crate::matcher::movie_file_matches_title_with_policy(
-                    &f.title,
+                    f.title_for_match(),
                     aka,
                     year,
                     &f.caption,
@@ -5281,7 +5281,7 @@ async fn build_streams_from_files(
     if !is_series && !year.trim().is_empty() {
         let tiers: Vec<crate::matcher::YearTier> = matched
             .iter()
-            .map(|f| crate::matcher::movie_year_tier(&f.title, &f.caption, year))
+            .map(|f| crate::matcher::movie_year_tier(f.title_for_match(), &f.caption, year))
             .collect();
         let keep = crate::matcher::year_keep_mask(&tiers);
         let before = matched.len();
@@ -8718,7 +8718,7 @@ async fn extra_episode_videos(
                     continue;
                 }
                 if !crate::matcher::series_file_matches_title_with_policy_short(
-                    &row.title,
+                    row.title_for_match(),
                     title,
                     key.0,
                     key.1,
@@ -14293,5 +14293,94 @@ mod tests {
         assert_eq!((sp.season, sp.episode), (2, 3));
         assert_eq!(sp.year, "2026", "profile year 0 falls back to the route year");
         assert_eq!(sp.aliases.to_vec(), vec!["Alternate Show".to_string()]);
+    }
+
+    #[test]
+    fn origin_match_title_lets_group_prefixed_rows_match_yunchu() {
+        let policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "revision": 7,
+                "profiles": [{
+                    "title": "Yunchu's Vengeance",
+                    "year": 2026,
+                    "aliases": ["Yunchus Vengeance"]
+                }]
+            }"#,
+        )
+        .expect("valid policy");
+        let row = serde_json::json!({
+            "short_code": "norm-dramadaily",
+            "title": "DramaDaily.360p.Yunchus.Vengeance.2026.E09.IQ.mp4",
+            "match_title": "Yunchus.Vengeance.2026.E09.IQ.mp4",
+            "release_group": "DramaDaily"
+        });
+        let f = crate::wp_data::wp_file_from(&row).expect("row parses");
+        assert_eq!(
+            f.title,
+            "DramaDaily.360p.Yunchus.Vengeance.2026.E09.IQ.mp4",
+            "original title stays the display string"
+        );
+        assert_eq!(f.title_for_match(), "Yunchus.Vengeance.2026.E09.IQ.mp4");
+        assert_eq!(f.release_group.as_deref(), Some("DramaDaily"));
+
+        // The normalized match title + the configured alias is accepted for
+        // the episodic row (season/episode parsing still uses the original
+        // title at the route's classify call sites).
+        assert!(
+            crate::matcher::series_file_matches_title_with_policy(
+                f.title_for_match(),
+                "Yunchu's Vengeance",
+                1,
+                9,
+                "2026",
+                &f.caption,
+                &[],
+                &[],
+                &policy,
+            ),
+            "match_title + configured alias must match Yunchu E09"
+        );
+        // The original group+quality-prefixed title is what the old matcher saw
+        // without a policy alias — it is rejected.
+        assert!(
+            !crate::matcher::series_file_matches_title(
+                &f.title,
+                "Yunchu's Vengeance",
+                1,
+                9,
+                "2026",
+                &f.caption,
+                &[],
+            ),
+            "the raw DramaDaily.360p prefix is not the title spelling"
+        );
+
+        // The strict movie matcher shows the same difference cleanly: the
+        // normalized title (alias spelled without the apostrophe) matches the
+        // canonical Yunchu's Vengeance, the raw group-prefixed file does not.
+        let movie_row = serde_json::json!({
+            "short_code": "norm-dramadaily-movie",
+            "title": "DramaDaily.360p.Yunchus.Vengeance.2026.1080p.WEB-DL.mkv",
+            "match_title": "Yunchus.Vengeance.2026.1080p.WEB-DL.mkv",
+            "release_group": "DramaDaily"
+        });
+        let mf = crate::wp_data::wp_file_from(&movie_row).expect("row parses");
+        assert!(crate::matcher::movie_file_matches_title_with_policy(
+            mf.title_for_match(),
+            "Yunchu's Vengeance",
+            "2026",
+            "",
+            "",
+            &policy,
+        ));
+        assert!(!crate::matcher::movie_file_matches_title_with_policy(
+            &mf.title,
+            "Yunchu's Vengeance",
+            "2026",
+            "",
+            "",
+            &policy,
+        ));
     }
 }

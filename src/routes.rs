@@ -4919,12 +4919,13 @@ fn candidates_cover_request(
 /// The ONE shared policy-alias origin search used by `handle_post_stream()`
 /// and `handle_external_stream()`.
 ///
-/// Only runs when `files` does not already cover the request, so a list that
-/// already has the requested episode/film never pays for an alias query. At
-/// most [`MAX_POLICY_ALIAS_SEARCHES`] aliases are probed. The origin search
-/// passes the alias as the TITLE (never an id) and the alias is NOT adopted as
-/// the canonical title: the matcher keeps the original target and loops the
-/// policy aliases itself (see `matcher::*_with_policy`).
+/// Runs whenever the title has policy aliases, even when the primary result
+/// already covers this episode: another spelling is a different release set,
+/// not merely a fallback (e.g. `Yunchu.s...` vs the `LayarAsia`/`DramaDaily`
+/// releases). At most [`MAX_POLICY_ALIAS_SEARCHES`] aliases are probed. The
+/// origin search passes the alias as the TITLE (never an id) and the alias is
+/// NOT adopted as the canonical title: the matcher keeps the original target
+/// and loops the policy aliases itself (see `matcher::*_with_policy`).
 #[allow(clippy::too_many_arguments)]
 async fn policy_alias_title_search_if_uncovered(
     kind: &str,
@@ -4934,11 +4935,8 @@ async fn policy_alias_title_search_if_uncovered(
     year: &str,
     season: i32,
     episode: i32,
-    files: &[crate::wp_data::WpFile],
+    _files: &[crate::wp_data::WpFile],
 ) -> Option<PolicyAliasHit> {
-    if candidates_cover_request(kind, files, title, aka, year, season, episode, policy) {
-        return None;
-    }
     let aliases = policy_origin_aliases(policy, title, aka, year);
     let mut hit: Option<PolicyAliasHit> = None;
     for alias in aliases.into_iter().take(MAX_POLICY_ALIAS_SEARCHES) {

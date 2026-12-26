@@ -280,46 +280,6 @@ pub fn norm_title_for_match(title: &str) -> String {
     squash(&a)
 }
 
-/// Port of `fd_stream_keyword_variants()` (backend.php:9820).
-///
-/// The origin's `search_files` is a literal Manticore match, so an apostrophe in
-/// a catalogue title makes the query miss files the uploaders named differently:
-/// `"Grey's Anatomy"` is stored as `Greys Anatomy`, `Grey s Anatomy` or
-/// `Grey Anatomy` depending on the uploader. Returns the keyword plus each
-/// normalised form, in the PHP's order, de-duplicated and empty-free.
-///
-/// Used by the zero-result fallback ladder in the stream route
-/// (`fd_fetch_episode_stream_files()` step 3, backend.php:10291).
-///
-/// The third form reproduces the PHP exactly, quirk included: the alternation is
-/// `['’`]s|s['’`]|\bs\b`, scanned left to right, so a word ending in `s` before
-/// the possessive (`"Princess's"`) matches the `s'` branch first and yields
-/// `"Princes"` — while `"Grey's"` correctly yields `"Grey"`. Verified against
-/// `bin/php.exe` for both, so do NOT "fix" it: a different form would issue a
-/// query the PHP never issues.
-pub fn stream_keyword_variants(keyword: &str) -> Vec<String> {
-    let keyword = keyword.trim();
-    if keyword.is_empty() {
-        return Vec::new();
-    }
-    fn push(out: &mut Vec<String>, v: String) {
-        if !v.is_empty() && !out.iter().any(|x| x == &v) {
-            out.push(v);
-        }
-    }
-    let mut out: Vec<String> = vec![keyword.to_string()];
-    // 1. apostrophe -> space ("Princess's" -> "Princess s").
-    push(&mut out, squash(&replace_all("['\u{2019}`]", keyword, " ")));
-    // 2. apostrophe removed entirely ("Princess's" -> "Princesss").
-    push(&mut out, squash(&replace_all("['\u{2019}`]", keyword, "")));
-    // 3. possessive removed ("Princess's" -> "Princess", "Grey's" -> "Grey").
-    push(
-        &mut out,
-        squash(&replace_all("(?:['\u{2019}`]s|s['\u{2019}`]|\\bs\\b)", keyword, "")),
-    );
-    out
-}
-
 /// `fd_title_words_prefix_match()`: only a whole-word PREFIX extension is the
 /// same work, so `balan the boy` is NOT `the boy` while `khurafat perjanjian
 /// syaitan` IS `khurafat`.
@@ -1324,12 +1284,12 @@ pub fn series_file_matches_title_with_siblings(
 
 /// Policy-aware [`series_file_matches_title_with_siblings()`].
 ///
-/// The origin's `release_groups` prefixes are peeled off the START of the file
-/// title, then the existing matcher runs unchanged for the requested title and
-/// for each policy alias configured for it (see
-/// [`crate::match_policy::MatchPolicy::aliases_for()`]). A policy with no
-/// groups and no profiles calls the existing matcher exactly once on the
-/// untouched title, so the empty policy is byte-for-byte the old behaviour.
+/// The caller passes [`crate::wp_data::WpFile::title_for_match`] — the origin's
+/// `match_title` when it supplied one — and the existing matcher runs for the
+/// requested title and each policy alias configured for it (see
+/// [`crate::match_policy::MatchPolicy::aliases_for()`]). The client does not
+/// strip release groups again; origin already did that when deriving
+/// `match_title`.
 #[allow(clippy::too_many_arguments)]
 pub fn series_file_matches_title_with_policy(
     file_title: &str,
@@ -1342,10 +1302,8 @@ pub fn series_file_matches_title_with_policy(
     sibling_names: &[String],
     policy: &crate::match_policy::MatchPolicy,
 ) -> bool {
-    let stripped =
-        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
     if series_file_matches_title_with_siblings(
-        stripped,
+        file_title,
         series_title,
         season,
         episode,
@@ -1358,7 +1316,7 @@ pub fn series_file_matches_title_with_policy(
     }
     for alias in policy.aliases_for(series_title, series_year) {
         if series_file_matches_title_with_siblings(
-            stripped,
+            file_title,
             &alias,
             season,
             episode,
@@ -1896,12 +1854,14 @@ pub fn movie_file_matches_title(
 
 /// Policy-aware [`movie_file_matches_title()`].
 ///
-/// Peels configured `release_groups` prefixes off the START of the file title
-/// and then runs the existing movie matcher with the requested title and each
-/// policy alias of the canonical title as that matcher's alternate-title input.
-/// This preserves the old AKA prefix rules without reading the legacy `aka`
-/// column. A second pass over the requested files (when the first pass matched
-/// none) is handled by [`movie_file_matches_title_with_policy_alias_target`].
+/// The caller passes [`crate::wp_data::WpFile::title_for_match`] — the origin's
+/// `match_title` when it supplied one — and the existing movie matcher runs
+/// with the requested title and each policy alias of the canonical title as
+/// that matcher's alternate-title input. This preserves the old AKA prefix
+/// rules without reading the legacy `aka` column. The client does not strip
+/// release groups again. A second pass over the requested files (when the
+/// first pass matched none) is handled by
+/// [`movie_file_matches_title_with_policy_alias_target`].
 ///
 /// The year/episode/title guards inside the existing matcher are untouched, so
 /// a release group can only remove a leading prefix — never relax the year
@@ -1914,14 +1874,12 @@ pub fn movie_file_matches_title_with_policy(
     file_caption: &str,
     policy: &crate::match_policy::MatchPolicy,
 ) -> bool {
-    let stripped =
-        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
-    if movie_file_matches_title(stripped, searched_title, searched_year, file_caption, "") {
+    if movie_file_matches_title(file_title, searched_title, searched_year, file_caption, "") {
         return true;
     }
     for alias in policy.aliases_for(searched_title, searched_year) {
         if movie_file_matches_title(
-            stripped,
+            file_title,
             searched_title,
             searched_year,
             file_caption,
@@ -1929,7 +1887,7 @@ pub fn movie_file_matches_title_with_policy(
         ) {
             return true;
         }
-        if movie_file_matches_title(stripped, &alias, searched_year, file_caption, "") {
+        if movie_file_matches_title(file_title, &alias, searched_year, file_caption, "") {
             return true;
         }
     }
@@ -1948,9 +1906,7 @@ pub fn movie_file_matches_title_with_policy_alias_target(
     primary_title: &str,
     policy: &crate::match_policy::MatchPolicy,
 ) -> bool {
-    let stripped =
-        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
-    movie_file_matches_title(stripped, alias, searched_year, file_caption, primary_title)
+    movie_file_matches_title(file_title, alias, searched_year, file_caption, primary_title)
 }
 
 /// True when a filename prefix is composed only of uploader/group/site words.
@@ -2922,30 +2878,6 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
-    }
-
-    /* fd_stream_keyword_variants -------------------------------------------- */
-
-    #[test]
-    fn stream_keyword_variants_cover_the_possessive_forms() {
-        // Values verified against `bin/php.exe` running the real
-        // `fd_stream_keyword_variants()`: every form it produces must be probe-able
-        // or the fallback ladder finds nothing.
-        assert_eq!(
-            stream_keyword_variants("Grey's Anatomy"),
-            vec!["Grey's Anatomy", "Grey s Anatomy", "Greys Anatomy", "Grey Anatomy"]
-        );
-        // The PHP's `s['’`]` branch wins before `\bs\b` for a word ending in "s",
-        // so "Princess's" yields "Princes" — identical in PHP (asserted there), and
-        // deliberately reproduced rather than corrected.
-        assert_eq!(
-            stream_keyword_variants("Princess's"),
-            vec!["Princess's", "Princess s", "Princesss", "Princes"]
-        );
-        // A plain title has exactly one form, so the ladder adds no queries.
-        assert_eq!(stream_keyword_variants("Positively Yours"), vec!["Positively Yours"]);
-        // Empty in, nothing out (never a query of "").
-        assert!(stream_keyword_variants("   ").is_empty());
     }
 
     /* trap 4: a title whose LAST word is a type word ------------------------ */
@@ -5338,22 +5270,24 @@ mod policy_match_tests {
     }
 
     #[test]
-    fn configured_release_group_prefix_is_stripped_for_movies() {
+    fn movie_matcher_uses_origin_match_title_without_group_stripping() {
         let policy = group_only_policy();
-        let movie = "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv";
+        let origin_match_title = "Yunchus.Vengeance.2026.1080p.mkv";
         assert!(movie_file_matches_title_with_policy(
-            movie,
+            origin_match_title,
             "Yunchus Vengeance",
             "2026",
             "",
             &policy
         ));
+        // Origin already removed the configured prefix. The client must not
+        // repeat that work or hide a response that forgot to provide match_title.
         assert!(!movie_file_matches_title_with_policy(
-            movie,
+            "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv",
             "Yunchus Vengeance",
             "2026",
             "",
-            &MatchPolicy::default()
+            &policy
         ));
         // A group inside the title is not a prefix, and the year guard is untouched.
         assert!(!movie_file_matches_title_with_policy(
@@ -5364,7 +5298,7 @@ mod policy_match_tests {
             &policy
         ));
         assert!(!movie_file_matches_title_with_policy(
-            "XYZGroup.Yunchus.Vengeance.2022.1080p.mkv",
+            "Yunchus.Vengeance.2022.1080p.mkv",
             "Yunchus Vengeance",
             "2026",
             "",
@@ -5373,13 +5307,11 @@ mod policy_match_tests {
     }
 
     #[test]
-    fn configured_release_group_prefix_is_stripped_for_series() {
+    fn series_matcher_uses_origin_match_title_without_group_stripping() {
         let policy = group_only_policy();
-        // A single-word target has no multi-word region fallback, so it fails
-        // with the fictional leading group until the policy peels it off.
-        let single = "XYZGroup.Solo.2026.S01E01.720p.mkv";
+        let single_origin = "Solo.2026.S01E01.720p.mkv";
         assert!(series_file_matches_title_with_policy(
-            single,
+            single_origin,
             "Solo",
             1,
             1,
@@ -5389,8 +5321,9 @@ mod policy_match_tests {
             &[],
             &policy
         ));
+        let single_raw_group = "XYZGroup.Solo.2026.S01E01.720p.mkv";
         assert!(!series_file_matches_title_with_policy(
-            single,
+            single_raw_group,
             "Solo",
             1,
             1,
@@ -5398,13 +5331,13 @@ mod policy_match_tests {
             "",
             &[],
             &[],
-            &MatchPolicy::default()
+            &policy
         ));
-        // The brief's example spelling with the configured alias + group.
-        let example = "XYZGroup.Yunchus.Vengeance.2026.S01E01.720p.mkv";
+        // Origin's match_title has the group removed but still needs the alias.
+        let example_origin = "Yunchus.Vengeance.2026.S01E01.720p.mkv";
         let with_alias = yunchu_policy();
         assert!(series_file_matches_title_with_policy(
-            example,
+            example_origin,
             "Yunchu's Vengeance",
             1,
             1,
@@ -5414,10 +5347,8 @@ mod policy_match_tests {
             &[],
             &with_alias
         ));
-        // Without the alias the apostrophe guard still rejects it, even though
-        // the group was stripped.
         assert!(!series_file_matches_title_with_policy(
-            example,
+            example_origin,
             "Yunchu's Vengeance",
             1,
             1,
@@ -5427,9 +5358,9 @@ mod policy_match_tests {
             &[],
             &policy
         ));
-        // Episode guard is not relaxed by the strip.
+        // Episode guard is not relaxed.
         assert!(!series_file_matches_title_with_policy(
-            "XYZGroup.Solo.2026.S01E02.720p.mkv",
+            "Solo.2026.S01E02.720p.mkv",
             "Solo",
             1,
             1,

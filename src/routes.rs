@@ -3860,14 +3860,6 @@ fn episode_probe_queries(keyword: &str, year: &str, season: i32, episode: i32) -
     }
     out.push(format!("{} {}", keyword, group));
     out.push(format!("{} {}", group, keyword));
-    // Possessive variants ("Princess's" vs "Princesss" vs "Princess") only add
-    // probes for the OR-group, and only when the hint actually has an apostrophe.
-    for variant in crate::matcher::stream_keyword_variants(keyword)
-        .into_iter()
-        .skip(1)
-    {
-        out.push(format!("{} {}", variant, group));
-    }
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     out.retain(|q| seen.insert(q.to_lowercase()));
     out
@@ -8604,52 +8596,40 @@ async fn extra_episode_videos(
         std::collections::BTreeMap::new();
     let mut tail = 0usize;
     if !keyword.is_empty() {
-        // Two variants at most: the plain keyword, then its possessive/accent
-        // form. More than that spends the origin's time for a handful of rows.
-        for kw in crate::matcher::stream_keyword_variants(&keyword)
-            .into_iter()
-            .take(2)
-        {
-            for row in crate::wp_data::search_files(&kw, 1000).await {
-                let (s, e, _) = crate::matcher::classify_season_episode(
-                    &row.title,
-                    row.season_num,
-                    row.episode_num,
-                    &row.caption,
-                );
-                let key = (s.max(1), e);
-                if e <= 0 || found.contains_key(&key) {
-                    continue;
-                }
-                // Two reasons to take a row: it fills a hole in the post's own
-                // numbering, or it is a genuine episode just past it.
-                let hole = gaps.contains(&key);
-                let newer = ceiling.map_or(false, |c| episode_is_tail(key, c));
-                if !hole && !(newer && tail < MAX_TAIL_EPISODES) {
-                    continue;
-                }
-                if !crate::matcher::series_file_matches_title_with_policy_short(
-                    row.title_for_match(),
-                    title,
-                    key.0,
-                    key.1,
-                    year,
-                    &row.caption,
-                    &[],
-                    &policy,
-                ) {
-                    continue;
-                }
-                found.insert(key, row);
-                if newer && !hole {
-                    tail += 1;
-                }
+        // Origin `/search-files` now expands apostrophe variants itself.
+        for row in crate::wp_data::search_files(&keyword, 1000).await {
+            let (s, e, _) = crate::matcher::classify_season_episode(
+                &row.title,
+                row.season_num,
+                row.episode_num,
+                &row.caption,
+            );
+            let key = (s.max(1), e);
+            if e <= 0 || found.contains_key(&key) {
+                continue;
             }
-            // The first variant already scanned the whole index for this
-            // keyword, so a second one only helps unfilled HOLES — variants
-            // dedupe to one for any title without an apostrophe.
-            if gaps.iter().all(|g| found.contains_key(g)) {
-                break;
+            // Two reasons to take a row: it fills a hole in the post's own
+            // numbering, or it is a genuine episode just past it.
+            let hole = gaps.contains(&key);
+            let newer = ceiling.map_or(false, |c| episode_is_tail(key, c));
+            if !hole && !(newer && tail < MAX_TAIL_EPISODES) {
+                continue;
+            }
+            if !crate::matcher::series_file_matches_title_with_policy_short(
+                row.title_for_match(),
+                title,
+                key.0,
+                key.1,
+                year,
+                &row.caption,
+                &[],
+                &policy,
+            ) {
+                continue;
+            }
+            found.insert(key, row);
+            if newer && !hole {
+                tail += 1;
             }
         }
     }
@@ -11905,11 +11885,11 @@ mod tests {
         let no_year = episode_probe_queries("Agent Kim", "", 1, 1);
         assert!(!no_year.iter().any(|s| s.contains("2026")));
         assert_eq!(no_year[0], "Agent Kim EP1");
-        // An apostrophe adds the possessive variants of the OR-group only.
+        // Origin `/search-files` expands apostrophe spellings. The client must
+        // not multiply the fallback probes for them.
         let apos = episode_probe_queries("Grey's Anatomy", "", 1, 1);
-        assert!(apos.iter().any(|s| s.starts_with("Greys Anatomy (")));
-        assert!(apos.iter().any(|s| s.starts_with("Grey Anatomy (")));
-        // A title without an apostrophe gains no extra probes.
+        assert_eq!(apos.len(), no_year.len());
+        assert!(!apos.iter().any(|s| s.starts_with("Greys Anatomy (")));
         assert_eq!(episode_probe_queries("Agent Kim", "", 1, 1).len(), no_year.len());
         // Nothing to probe -> no queries at all.
         assert!(episode_probe_queries("", "", 1, 1).is_empty());
@@ -14025,15 +14005,13 @@ mod tests {
             1,
             &policy
         ));
-        // A movie is covered by the film's title/year through the same policy.
+        // A movie is covered by origin's match_title (group removed) through the
+        // same policy. The client does not strip release groups again.
         let film = vec![WpFile {
             title: "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv".to_string(),
+            match_title: Some("Yunchus.Vengeance.2026.1080p.mkv".to_string()),
             ..Default::default()
         }];
-        let group_policy = crate::match_policy::MatchPolicy::parse(
-            br#"{"schema": 1, "release_groups": ["XYZGroup"]}"#,
-        )
-        .expect("valid policy");
         assert!(candidates_cover_request(
             "movie",
             &film,
@@ -14041,11 +14019,15 @@ mod tests {
             "2026",
             0,
             0,
-            &group_policy
+            &crate::match_policy::MatchPolicy::default()
         ));
+        let raw_group = vec![WpFile {
+            title: "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
         assert!(!candidates_cover_request(
             "movie",
-            &film,
+            &raw_group,
             "Yunchus Vengeance",
             "2026",
             0,

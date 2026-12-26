@@ -1022,7 +1022,11 @@ pub fn episode_subtitle_matches_with_siblings(
 const STOP_WORDS: [&str; 12] = ["the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "dan", "the"];
 
 /// Port of `fd_series_file_matches_title()` (backend.php:9220).
+///
+/// Kept as the policy-free public entry point (tests/backcompat); routes use
+/// [`series_file_matches_title_with_policy`] instead.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn series_file_matches_title(
     file_title: &str,
     series_title: &str,
@@ -1316,6 +1320,83 @@ pub fn series_file_matches_title_with_siblings(
     }
 
     false
+}
+
+/// Policy-aware [`series_file_matches_title_with_siblings()`].
+///
+/// The origin's `release_groups` prefixes are peeled off the START of the file
+/// title, then the existing matcher runs unchanged for the requested title and
+/// for each policy alias configured for it (see
+/// [`crate::match_policy::MatchPolicy::aliases_for()`]). A policy with no
+/// groups and no profiles calls the existing matcher exactly once on the
+/// untouched title, so the empty policy is byte-for-byte the old behaviour.
+#[allow(clippy::too_many_arguments)]
+pub fn series_file_matches_title_with_policy(
+    file_title: &str,
+    series_title: &str,
+    season: i32,
+    episode: i32,
+    series_year: &str,
+    file_caption: &str,
+    episode_names: &[String],
+    sibling_names: &[String],
+    policy: &crate::match_policy::MatchPolicy,
+) -> bool {
+    let stripped =
+        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
+    if series_file_matches_title_with_siblings(
+        stripped,
+        series_title,
+        season,
+        episode,
+        series_year,
+        file_caption,
+        episode_names,
+        sibling_names,
+    ) {
+        return true;
+    }
+    for alias in policy.aliases_for(series_title, series_year) {
+        if series_file_matches_title_with_siblings(
+            stripped,
+            &alias,
+            season,
+            episode,
+            series_year,
+            file_caption,
+            episode_names,
+            sibling_names,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The policy-aware counterpart of [`series_file_matches_title()`] (no sibling
+/// episode names). Used by metadata gap filling.
+#[allow(clippy::too_many_arguments)]
+pub fn series_file_matches_title_with_policy_short(
+    file_title: &str,
+    series_title: &str,
+    season: i32,
+    episode: i32,
+    series_year: &str,
+    file_caption: &str,
+    episode_names: &[String],
+    policy: &crate::match_policy::MatchPolicy,
+) -> bool {
+    series_file_matches_title_with_policy(
+        file_title,
+        series_title,
+        season,
+        episode,
+        series_year,
+        file_caption,
+        episode_names,
+        &[],
+        policy,
+    )
 }
 
 /* ── fd_movie_file_matches_title ───────────────────────────────────────────── */
@@ -1810,6 +1891,51 @@ pub fn movie_file_matches_title(
         }
     }
 
+    false
+}
+
+/// Policy-aware [`movie_file_matches_title()`].
+///
+/// Peels configured `release_groups` prefixes off the START of the file title
+/// and then runs the existing movie matcher for the requested title (with its
+/// `searched_aka`) and, when it did not match, for each policy alias of the
+/// canonical title. The year/episode/title guards inside the existing matcher
+/// are untouched, so a release group can only remove a leading prefix — never
+/// relax the year check or the title equality. An empty policy is exactly the
+/// old single call.
+pub fn movie_file_matches_title_with_policy(
+    file_title: &str,
+    searched_title: &str,
+    searched_year: &str,
+    file_caption: &str,
+    searched_aka: &str,
+    policy: &crate::match_policy::MatchPolicy,
+) -> bool {
+    let stripped =
+        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
+    if movie_file_matches_title(
+        stripped,
+        searched_title,
+        searched_year,
+        file_caption,
+        searched_aka,
+    ) {
+        return true;
+    }
+    for alias in policy.aliases_for(searched_title, searched_year) {
+        if movie_file_matches_title(stripped, &alias, searched_year, file_caption, searched_aka) {
+            return true;
+        }
+    }
+    // An alternate title can itself be the canonical title of a policy profile.
+    if !searched_aka.is_empty() && searched_aka != searched_title {
+        for alias in policy.aliases_for(searched_aka, searched_year) {
+            if movie_file_matches_title(stripped, &alias, searched_year, file_caption, searched_title)
+            {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -5096,5 +5222,244 @@ mod tests {
             );
         }
         assert!(kept.len() > 100, "kept {} of 142", kept.len());
+    }
+}
+
+/* ── origin match policy (client-policy) ──────────────────────────────────── */
+
+#[cfg(test)]
+mod policy_match_tests {
+    use super::*;
+    use crate::match_policy::MatchPolicy;
+
+    fn yunchu_policy() -> MatchPolicy {
+        MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "revision": 7,
+                "release_groups": ["XYZGroup"],
+                "profiles": [
+                    {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
+                ]
+            }"#,
+        )
+        .expect("valid policy")
+    }
+
+    fn group_only_policy() -> MatchPolicy {
+        MatchPolicy::parse(br#"{"schema": 1, "release_groups": ["XYZGroup"]}"#).expect("valid policy")
+    }
+
+    #[test]
+    fn policy_alias_makes_the_yunchu_e01_file_match() {
+        let file = "Yunchus.Vengeance.2026.S01E01.720p.mkv";
+        let policy = yunchu_policy();
+        assert!(
+            series_file_matches_title_with_policy(
+                file,
+                "Yunchu's Vengeance",
+                1,
+                1,
+                "2026",
+                "",
+                &[],
+                &[],
+                &policy,
+            ),
+            "the no-apostrophe spelling is a configured alias"
+        );
+        // Empty policy = the previous matcher: the no-apostrophe spelling is
+        // still rejected (policy is additive, not a rewrite).
+        assert!(!series_file_matches_title_with_policy(
+            file,
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &MatchPolicy::default(),
+        ));
+        // The old public entry point is unchanged too.
+        assert!(!series_file_matches_title_with_siblings(
+            file,
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn policy_alias_does_not_override_the_episode_or_year_guard() {
+        let policy = yunchu_policy();
+        // Right spelling, wrong episode.
+        assert!(!series_file_matches_title_with_policy(
+            "Yunchus.Vengeance.2026.S01E02.720p.mkv",
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy,
+        ));
+        // Right spelling/episode, wrong year: the series year guard still rejects.
+        assert!(!series_file_matches_title_with_policy(
+            "Yunchus.Vengeance.2021.S01E01.720p.mkv",
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy,
+        ));
+    }
+
+    #[test]
+    fn configured_release_group_prefix_is_stripped_for_movies() {
+        let policy = group_only_policy();
+        let movie = "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv";
+        assert!(movie_file_matches_title_with_policy(
+            movie,
+            "Yunchus Vengeance",
+            "2026",
+            "",
+            "",
+            &policy
+        ));
+        assert!(!movie_file_matches_title_with_policy(
+            movie,
+            "Yunchus Vengeance",
+            "2026",
+            "",
+            "",
+            &MatchPolicy::default()
+        ));
+        // A group inside the title is not a prefix, and the year guard is untouched.
+        assert!(!movie_file_matches_title_with_policy(
+            "Yunchus.Vengeance.XYZGroup.2026.1080p.mkv",
+            "Yunchus Vengeance",
+            "2026",
+            "",
+            "",
+            &policy
+        ));
+        assert!(!movie_file_matches_title_with_policy(
+            "XYZGroup.Yunchus.Vengeance.2022.1080p.mkv",
+            "Yunchus Vengeance",
+            "2026",
+            "",
+            "",
+            &policy
+        ));
+    }
+
+    #[test]
+    fn configured_release_group_prefix_is_stripped_for_series() {
+        let policy = group_only_policy();
+        // A single-word target has no multi-word region fallback, so it fails
+        // with the fictional leading group until the policy peels it off.
+        let single = "XYZGroup.Solo.2026.S01E01.720p.mkv";
+        assert!(series_file_matches_title_with_policy(
+            single,
+            "Solo",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy
+        ));
+        assert!(!series_file_matches_title_with_policy(
+            single,
+            "Solo",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &MatchPolicy::default()
+        ));
+        // The brief's example spelling with the configured alias + group.
+        let example = "XYZGroup.Yunchus.Vengeance.2026.S01E01.720p.mkv";
+        let with_alias = yunchu_policy();
+        assert!(series_file_matches_title_with_policy(
+            example,
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &with_alias
+        ));
+        // Without the alias the apostrophe guard still rejects it, even though
+        // the group was stripped.
+        assert!(!series_file_matches_title_with_policy(
+            example,
+            "Yunchu's Vengeance",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy
+        ));
+        // Episode guard is not relaxed by the strip.
+        assert!(!series_file_matches_title_with_policy(
+            "XYZGroup.Solo.2026.S01E02.720p.mkv",
+            "Solo",
+            1,
+            1,
+            "2026",
+            "",
+            &[],
+            &[],
+            &policy
+        ));
+    }
+
+    #[test]
+    fn empty_policy_is_identical_to_the_previous_matchers() {
+        let empty = MatchPolicy::default();
+        for (file, title, year) in [
+            ("Yunchus.Vengeance.2026.S01E01.720p.mkv", "Yunchu's Vengeance", "2026"),
+            ("Yunchu's.Vengeance.2026.S01E01.720p.mkv", "Yunchu's Vengeance", "2026"),
+            ("Something.Else.2026.S01E01.720p.mkv", "Yunchu's Vengeance", "2026"),
+        ] {
+            assert_eq!(
+                series_file_matches_title_with_policy(
+                    file, title, 1, 1, year, "", &[], &[], &empty
+                ),
+                series_file_matches_title_with_siblings(file, title, 1, 1, year, "", &[], &[])
+            );
+        }
+        for (file, title, year, aka) in [
+            ("Some.Film.2026.1080p.mkv", "Some Film", "2026", ""),
+            (
+                "Khurafat.Perjanjian.Syaitan.2011.1080p.mkv",
+                "Superstition",
+                "2011",
+                "Khurafat",
+            ),
+            ("Something.Else.2026.1080p.mkv", "Some Film", "2026", ""),
+        ] {
+            assert_eq!(
+                movie_file_matches_title_with_policy(file, title, year, "", aka, &empty),
+                movie_file_matches_title(file, title, year, "", aka)
+            );
+        }
     }
 }

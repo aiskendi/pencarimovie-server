@@ -38,6 +38,7 @@ mod fileid;
 mod httpc;
 mod lanes;
 mod log;
+mod match_policy;
 mod matcher;
 mod media_probe;
 mod mint;

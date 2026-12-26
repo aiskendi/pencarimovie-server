@@ -3037,15 +3037,23 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 /* ── stream route ─────────────────────────────────────────────────────────── */
 
 async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
+    // ONE origin-policy snapshot per request: the response cache key, every
+    // matcher call and every alias origin search below use THIS revision (no
+    // mixing even if origin publishes a new one meanwhile). The refresh is
+    // TTL-bounded; a missing /client-policy keeps the previous snapshot.
+    let policy = crate::match_policy::snapshot().await;
     // `/stream/*` response cache (300 s), the equivalent of the PHP's
     // `stream_cache_*.json`. Checked BEFORE any origin/upstream work, so a warm
-    // list costs one hash lookup. `finish_streams()` fills it.
+    // list costs one hash lookup. `finish_streams()` fills it. The active
+    // policy revision is part of the key: a newly published policy can never
+    // be hidden by a list cached under an older revision.
     let skey = stream_cache_key(
         item_type,
         item_id,
         &ctx.base_url,
         &ctx.config_fp,
         &stream_cache_scope(ctx),
+        policy.revision,
     );
     if let Some(hit) = crate::cache::get("stream", &skey) {
         if let Some(list) = hit.get("streams").and_then(|s| s.as_array()) {
@@ -3249,13 +3257,14 @@ async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, ite
             }],
             false,
             1,
+            policy.revision,
         )
         .await;
     }
 
     // `pm:post:<id>[:S:E]` — the post's own file set through the matcher.
     if let Some(rest) = item_id.strip_prefix("pm:post:") {
-        return handle_post_stream(ctx, item_type, item_id, rest, None).await;
+        return handle_post_stream(ctx, item_type, item_id, rest, None, policy.as_ref()).await;
     }
 
     // Any other id (`tt…`, `tmdb:…`, `kitsu:…`, `mal:…`): resolve the identity,
@@ -3266,7 +3275,9 @@ async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, ite
     // does the same with `\Amp\async`).
     if parse_external_id(item_id).is_some() {
         let upstream = spawn_upstream_streams(ctx, item_type, item_id);
-        if let Some(resp) = handle_external_stream(ctx, item_type, item_id, upstream).await {
+        if let Some(resp) =
+            handle_external_stream(ctx, item_type, item_id, upstream, policy.as_ref()).await
+        {
             return resp;
         }
     }
@@ -3278,7 +3289,17 @@ async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, ite
     // local path in `handle_external_stream()`.)
     let upstream_items = await_upstream(spawn_upstream_streams(ctx, item_type, item_id), true).await;
     if !upstream_items.is_empty() {
-        return finish_streams(ctx, item_type, item_id, item_id, upstream_items, false, 0).await;
+        return finish_streams(
+            ctx,
+            item_type,
+            item_id,
+            item_id,
+            upstream_items,
+            false,
+            0,
+            policy.revision,
+        )
+        .await;
     }
     crate::diagnostics::record(
         "stream_incident",
@@ -3294,7 +3315,17 @@ async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, ite
     // "No Streams Found" card, and — like every other answer — the sponsor above
     // it. It used to be a bare `{"streams":[]}`, the one shape in the whole route
     // with no sponsored item at all.
-    finish_streams(ctx, item_type, item_id, item_id, Vec::new(), false, 0).await
+    finish_streams(
+        ctx,
+        item_type,
+        item_id,
+        item_id,
+        Vec::new(),
+        false,
+        0,
+        policy.revision,
+    )
+    .await
 }
 
 /// Upstream stream-list task (`fd_http_get_many_amp` over the upstream
@@ -3398,13 +3429,24 @@ async fn handle_post_stream(
     item_id: &str,
     rest: &str,
     upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> Response {
     let mut it = rest.split(':');
     let post_id = it.next().unwrap_or("").trim().to_string();
     let season: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let episode: i32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     if post_id.is_empty() || !post_id.chars().all(|c| c.is_ascii_digit()) {
-        return finish_streams(ctx, item_type, item_id, item_id, Vec::new(), false, 0).await;
+        return finish_streams(
+            ctx,
+            item_type,
+            item_id,
+            item_id,
+            Vec::new(),
+            false,
+            0,
+            policy.revision,
+        )
+        .await;
     }
     let is_series = item_type.contains("series") || season > 0 || episode > 0;
     let (eff_season, eff_episode) = effective_season_episode(is_series, season, episode);
@@ -3459,15 +3501,26 @@ async fn handle_post_stream(
         // upstream item, when there is one, replaces that card: the PHP merges
         // upstreams BEFORE deciding `$hasPlayableStreams`.
         let merged = await_upstream(upstream, true).await;
-        return finish_streams(ctx, item_type, item_id, item_id, merged, false, 0).await;
+        return finish_streams(
+            ctx,
+            item_type,
+            item_id,
+            item_id,
+            merged,
+            false,
+            0,
+            policy.revision,
+        )
+        .await;
     }
 
     let mut files = if is_series {
         // Fast Path 1 — the whole `fd_fetch_episode_stream_files()` ladder, which
-        // also owns the post's own file set (its step 0).
+        // also owns the post's own file set (its step 0). The policy's alias
+        // spellings are accepted by its `$add()` filter.
         let resolved = resolve_episode_files(
             ctx.settings.as_ref(),
-            &post_id, &title, &year, &imdb_id, eff_season, eff_episode,
+            &post_id, &title, &year, &imdb_id, eff_season, eff_episode, policy,
         )
         .await;
         title = resolved.title;
@@ -3509,6 +3562,22 @@ async fn handle_post_stream(
             files = f2;
         }
     }
+    // The policy's alias spellings are extra origin TITLE searches, tried only
+    // when the candidates gathered so far do not cover this request (the
+    // requested episode for a series; the film's title/year for a movie).
+    // Results merge into `files`; the matcher still decides every row.
+    let alias_hit = policy_alias_title_search_if_uncovered(
+        if is_series { "series" } else { "movie" },
+        policy,
+        &title,
+        &aka,
+        &year,
+        eff_season,
+        eff_episode,
+        &files,
+    )
+    .await;
+    merge_policy_alias_hit(&mut files, &mut year, alias_hit);
     build_streams_from_files(
         ctx,
         item_type,
@@ -3521,6 +3590,7 @@ async fn handle_post_stream(
         eff_season,
         eff_episode,
         upstream,
+        policy,
     )
     .await
 }
@@ -3563,6 +3633,7 @@ fn add_episode_files(
     names: &[String],
     siblings: &[String],
     max: usize,
+    policy: &crate::match_policy::MatchPolicy,
 ) {
     let series_title = if title.trim().is_empty() { keyword } else { title };
     for f in files {
@@ -3581,7 +3652,7 @@ fn add_episode_files(
         if !crate::matcher::file_matches_episode(parsed, season, episode) {
             continue;
         }
-        if !crate::matcher::series_file_matches_title_with_siblings(
+        if !crate::matcher::series_file_matches_title_with_policy(
             &f.title,
             series_title,
             season,
@@ -3590,6 +3661,7 @@ fn add_episode_files(
             &f.caption,
             names,
             siblings,
+            policy,
         ) {
             continue;
         }
@@ -3690,8 +3762,21 @@ async fn resolve_episode_files(
     imdb_id: &str,
     season: i32,
     episode: i32,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> EpisodeResolution {
-    resolve_episode_files_with(settings, post_id, "", Vec::new(), title, year, imdb_id, season, episode).await
+    resolve_episode_files_with(
+        settings,
+        post_id,
+        "",
+        Vec::new(),
+        title,
+        year,
+        imdb_id,
+        season,
+        episode,
+        policy,
+    )
+    .await
 }
 
 /// The same ladder for a series reached through an EXTERNAL id (`tt…`, `tmdb:…`).
@@ -3717,8 +3802,21 @@ async fn resolve_external_episode_files(
     season: i32,
     episode: i32,
     seed: Vec<crate::wp_data::WpFile>,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> EpisodeResolution {
-    resolve_episode_files_with(settings, "", external_id, seed, title, year, imdb_id, season, episode).await
+    resolve_episode_files_with(
+        settings,
+        "",
+        external_id,
+        seed,
+        title,
+        year,
+        imdb_id,
+        season,
+        episode,
+        policy,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3732,6 +3830,7 @@ async fn resolve_episode_files_with(
     imdb_id: &str,
     season: i32,
     episode: i32,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> EpisodeResolution {
     const MAX_FILES: usize = 250;
     /// `$thinThreshold = max(3, ceil($maxFiles / 4))` — backend.php:10290.
@@ -3822,6 +3921,7 @@ async fn resolve_episode_files_with(
             &episode_names,
             &sibling_names,
             MAX_FILES,
+            policy,
         );
         log(
             "stream: episode files from the title search",
@@ -3858,6 +3958,7 @@ async fn resolve_episode_files_with(
             &episode_names,
             &sibling_names,
             MAX_FILES,
+            policy,
         );
         log(
             "stream: episode files from cached post set",
@@ -3903,6 +4004,7 @@ async fn resolve_episode_files_with(
             &episode_names,
             &sibling_names,
             MAX_FILES,
+            policy,
         );
         if all.len() > before {
             log(
@@ -3967,6 +4069,7 @@ async fn resolve_episode_files_with(
                     &episode_names,
                     &sibling_names,
                     MAX_FILES,
+                    policy,
                 );
             }
             log(
@@ -4022,6 +4125,7 @@ async fn handle_external_stream(
     item_type: &str,
     item_id: &str,
     upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> Option<Response> {
     let (prefix, value, mut season, mut episode) = parse_external_id(item_id)?;
     // LOCAL IDENTITY MEMORY, before ANY origin call (`ext_meta_<id>.json`,
@@ -4100,7 +4204,9 @@ async fn handle_external_stream(
             } else {
                 pid
             };
-            return Some(handle_post_stream(ctx, item_type, item_id, &rest, upstream).await);
+            return Some(
+                handle_post_stream(ctx, item_type, item_id, &rest, upstream, policy).await,
+            );
         }
         // (1) ID-ONLY ORIGIN PROBE. `/stream-files` resolves the identity from
         // `id` itself and answers `resolved_title`, so an id that is not in the
@@ -4178,6 +4284,7 @@ async fn handle_external_stream(
                         season,
                         episode,
                         upstream,
+                        policy,
                     )
                     .await,
                 );
@@ -4322,7 +4429,19 @@ async fn handle_external_stream(
             serde_json::json!({"item_type": item_type, "runtime": "pencarimovie-server"}),
         );
         let merged = await_upstream(upstream, true).await;
-        return Some(finish_streams(ctx, item_type, item_id, item_id, merged, false, 0).await);
+        return Some(
+            finish_streams(
+                ctx,
+                item_type,
+                item_id,
+                item_id,
+                merged,
+                false,
+                0,
+                policy.revision,
+            )
+            .await,
+        );
     }
 
     let kind = if item_type == "series" || season > 0 { "series" } else { "movie" };
@@ -4335,7 +4454,8 @@ async fn handle_external_stream(
     // The title search can also answer with a non-empty set of DIFFERENT films
     // (same title, wrong year/garbage rows); that is not a reason to skip the
     // alternate-title rung.
-    if title_results_need_aka(kind, &files, &title, &year, &aka) {
+    let (aka_season, aka_episode) = effective_season_episode(kind == "series", season, episode);
+    if title_results_need_aka(kind, &files, &title, &year, &aka, aka_season, aka_episode, policy) {
         let (r2, _, f2) = crate::wp_data::stream_files_by_title(kind, &aka, &year, item_id).await;
         if !f2.is_empty() {
             files = f2;
@@ -4401,6 +4521,25 @@ async fn handle_external_stream(
         title = resolved;
     }
 
+    // POLICY ALIASES: extra origin TITLE searches, only when every primary rung
+    // above (primary title, aka, clean keyword, id probe) still leaves the
+    // requested episode (series) or the film (movie) uncovered. A non-empty
+    // primary page for OTHER episodes is not coverage.
+    let (alias_season, alias_episode) =
+        effective_season_episode(kind == "series", season, episode);
+    let alias_hit = policy_alias_title_search_if_uncovered(
+        kind,
+        policy,
+        &title,
+        &aka,
+        &year,
+        alias_season,
+        alias_episode,
+        &files,
+    )
+    .await;
+    merge_policy_alias_hit(&mut files, &mut year, alias_hit);
+
     // The by-id page joins the ladder as an extra seed: it is already resolved,
     // already paid for, and the `$add()` filter below decides what it may
     // contribute.
@@ -4426,6 +4565,7 @@ async fn handle_external_stream(
             eff_season,
             eff_episode,
             files,
+            policy,
         )
         .await;
         title = r.title;
@@ -4471,6 +4611,7 @@ async fn handle_external_stream(
                     1,
                     absolute,
                     Vec::new(),
+                    policy,
                 )
                 .await;
                 if !r2.files.is_empty() {
@@ -4497,25 +4638,213 @@ async fn handle_external_stream(
             eff_season,
             eff_episode,
             upstream,
+            policy,
         )
         .await,
     )
 }
 
+/// Cap on origin title searches spent on policy aliases for ONE request.
+const MAX_POLICY_ALIAS_SEARCHES: usize = 4;
+
+/// Rows returned by the policy-alias origin title searches of one request.
+struct PolicyAliasHit {
+    /// The alias spellings that answered (in probe order).
+    aliases: Vec<String>,
+    /// `resolved_year` from the first alias answer; adopted only when the
+    /// request has no year of its own.
+    resolved_year: String,
+    /// Candidate rows from every probed alias (the matcher still filters).
+    files: Vec<crate::wp_data::WpFile>,
+}
+
+/// Aliases to try as origin search keywords: policy aliases for the canonical
+/// title and (when present) for the catalogue's alternate title.
+///
+/// Spellings already searched (the title and `aka`, compared through the
+/// matcher's own title normaliser) are excluded, as are duplicates between
+/// profiles. The returned strings keep the origin's casing.
+fn policy_origin_aliases(
+    policy: &crate::match_policy::MatchPolicy,
+    title: &str,
+    aka: &str,
+    year: &str,
+) -> Vec<String> {
+    let title_key = crate::matcher::norm_title_for_match(title);
+    let aka_key = crate::matcher::norm_title_for_match(aka);
+    let mut skip: Vec<String> = Vec::new();
+    if !title_key.is_empty() {
+        skip.push(title_key);
+    }
+    if !aka_key.is_empty() {
+        skip.push(aka_key);
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for alias in policy
+        .aliases_for(title, year)
+        .into_iter()
+        .chain(policy.aliases_for(aka, year))
+    {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            continue;
+        }
+        let key = crate::matcher::norm_title_for_match(alias);
+        if key.is_empty() || skip.iter().any(|s| s == &key) {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(alias.to_string());
+        }
+    }
+    out
+}
+
+/// Does `files` contain at least one candidate that covers this request under
+/// the policy-aware matcher (the requested episode for a series; title + year
+/// for a movie)? Used ONLY to decide whether an alias origin search is worth
+/// spending — the final list is still built by the matcher.
+#[allow(clippy::too_many_arguments)]
+fn candidates_cover_request(
+    kind: &str,
+    files: &[crate::wp_data::WpFile],
+    title: &str,
+    aka: &str,
+    year: &str,
+    season: i32,
+    episode: i32,
+    policy: &crate::match_policy::MatchPolicy,
+) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    if kind == "series" {
+        if episode <= 0 {
+            return false;
+        }
+        let season = season.max(1);
+        files.iter().any(|f| {
+            crate::matcher::series_file_matches_title_with_policy(
+                &f.title, title, season, episode, year, &f.caption, &[], &[], policy,
+            ) || (!aka.trim().is_empty()
+                && crate::matcher::series_file_matches_title_with_policy(
+                    &f.title, aka, season, episode, year, &f.caption, &[], &[], policy,
+                ))
+        })
+    } else {
+        files.iter().any(|f| {
+            crate::matcher::movie_file_matches_title_with_policy(
+                &f.title, title, year, &f.caption, aka, policy,
+            )
+        })
+    }
+}
+
+/// The ONE shared policy-alias origin search used by `handle_post_stream()`
+/// and `handle_external_stream()`.
+///
+/// Only runs when `files` does not already cover the request, so a list that
+/// already has the requested episode/film never pays for an alias query. At
+/// most [`MAX_POLICY_ALIAS_SEARCHES`] aliases are probed. The origin search
+/// passes the alias as the TITLE (never an id) and the alias is NOT adopted as
+/// the canonical title: the matcher keeps the original target and loops the
+/// policy aliases itself (see `matcher::*_with_policy`).
+#[allow(clippy::too_many_arguments)]
+async fn policy_alias_title_search_if_uncovered(
+    kind: &str,
+    policy: &crate::match_policy::MatchPolicy,
+    title: &str,
+    aka: &str,
+    year: &str,
+    season: i32,
+    episode: i32,
+    files: &[crate::wp_data::WpFile],
+) -> Option<PolicyAliasHit> {
+    if candidates_cover_request(kind, files, title, aka, year, season, episode, policy) {
+        return None;
+    }
+    let aliases = policy_origin_aliases(policy, title, aka, year);
+    let mut hit: Option<PolicyAliasHit> = None;
+    for alias in aliases.into_iter().take(MAX_POLICY_ALIAS_SEARCHES) {
+        let (_, resolved_year, found) =
+            crate::wp_data::stream_files_by_title(kind, &alias, year, "").await;
+        if found.is_empty() {
+            continue;
+        }
+        let covers = candidates_cover_request(kind, &found, title, aka, year, season, episode, policy);
+        let entry = hit.get_or_insert_with(|| PolicyAliasHit {
+            aliases: Vec::new(),
+            resolved_year: String::new(),
+            files: Vec::new(),
+        });
+        entry.aliases.push(alias.clone());
+        if entry.resolved_year.is_empty() && !resolved_year.is_empty() {
+            entry.resolved_year = resolved_year;
+        }
+        entry.files.extend(found);
+        log(
+            "stream: policy alias title search answered",
+            &serde_json::json!({
+                "kind": kind, "alias": alias, "year": year,
+                "files": entry.files.len(), "covers": covers,
+            }),
+        );
+        if covers {
+            break;
+        }
+    }
+    hit
+}
+
+/// Merge `hit.files` into `files`, logging the single alias-search outcome and
+/// adopting `resolved_year` only when the request had no year. Shared by both
+/// stream handlers.
+fn merge_policy_alias_hit(
+    files: &mut Vec<crate::wp_data::WpFile>,
+    year: &mut String,
+    hit: Option<PolicyAliasHit>,
+) {
+    if let Some(hit) = hit {
+        log(
+            "stream: policy alias title search merged",
+            &serde_json::json!({
+                "aliases": hit.aliases,
+                "files_added": hit.files.len(),
+                "resolved_year": hit.resolved_year,
+            }),
+        );
+        if year.trim().is_empty() && !hit.resolved_year.is_empty() {
+            *year = hit.resolved_year;
+        }
+        files.extend(hit.files);
+    }
+}
+
 /// When to spend the extra origin title search for the alternate title.
 ///
 /// `aka` is carried on `media_ids_idx` rows; a title search can return files for
-/// a different film with the same name.  For movies, check the actual matcher
+/// a different film with the same name. For movies, check the actual matcher
 /// result instead of only `files.is_empty()` (the old gate) so the alternate
 /// title still runs when the primary search answered with non-matching rows.
-/// The series ladder is deliberately left on its existing `files.is_empty()`
-/// gate: its titles/episode probes follow a separate matcher.
+///
+/// For a SERIES the primary title search returns a page of the WHOLE show, not
+/// the requested episode: 19 rows for E06-E24 must not suppress the alternate
+/// title (or a policy alias) when E01 is still missing. The gate therefore asks
+/// whether any candidate matches THIS series and the requested season/episode
+/// (under the policy-aware matcher, so an alias spelling counts as coverage).
+/// With no requested episode there is no coverage question, so the old
+/// empty-only gate is kept.
+#[allow(clippy::too_many_arguments)]
 fn title_results_need_aka(
     kind: &str,
     files: &[crate::wp_data::WpFile],
     title: &str,
     year: &str,
     aka: &str,
+    season: i32,
+    episode: i32,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> bool {
     if aka.is_empty() {
         return false;
@@ -4523,11 +4852,23 @@ fn title_results_need_aka(
     if files.is_empty() {
         return true;
     }
-    if kind != "movie" {
+    if kind == "movie" {
+        return !files.iter().any(|f| {
+            crate::matcher::movie_file_matches_title_with_policy(
+                &f.title, title, year, &f.caption, aka, policy,
+            )
+        });
+    }
+    if episode <= 0 {
         return false;
     }
+    let season = season.max(1);
     !files.iter().any(|f| {
-        crate::matcher::movie_file_matches_title(&f.title, title, year, &f.caption, aka)
+        crate::matcher::series_file_matches_title_with_policy(
+            &f.title, title, season, episode, year, &f.caption, &[], &[], policy,
+        ) || crate::matcher::series_file_matches_title_with_policy(
+            &f.title, aka, season, episode, year, &f.caption, &[], &[], policy,
+        )
     })
 }
 
@@ -4683,6 +5024,7 @@ async fn build_streams_from_files(
     season: i32,
     episode: i32,
     upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    policy: &crate::match_policy::MatchPolicy,
 ) -> Response {
     let is_series = item_type == "series" || season > 0 || episode > 0;
     // Verified episode names (`fd_upstream_episode_names`) let the matcher
@@ -4709,7 +5051,7 @@ async fn build_streams_from_files(
         .iter()
         .filter(|f| {
             if is_series {
-                crate::matcher::series_file_matches_title(
+                crate::matcher::series_file_matches_title_with_policy(
                     &f.title,
                     title,
                     season.max(1),
@@ -4717,9 +5059,18 @@ async fn build_streams_from_files(
                     year,
                     &f.caption,
                     &episode_names,
+                    &[],
+                    policy,
                 )
             } else {
-                crate::matcher::movie_file_matches_title(&f.title, title, year, &f.caption, aka)
+                crate::matcher::movie_file_matches_title_with_policy(
+                    &f.title,
+                    title,
+                    year,
+                    &f.caption,
+                    aka,
+                    policy,
+                )
             }
         })
         .cloned()
@@ -4729,7 +5080,16 @@ async fn build_streams_from_files(
     if matched.is_empty() && !is_series && !aka.is_empty() && aka != title {
         matched = files
             .iter()
-            .filter(|f| crate::matcher::movie_file_matches_title(&f.title, aka, year, &f.caption, title))
+            .filter(|f| {
+                crate::matcher::movie_file_matches_title_with_policy(
+                    &f.title,
+                    aka,
+                    year,
+                    &f.caption,
+                    title,
+                    policy,
+                )
+            })
             .cloned()
             .collect();
     }
@@ -4789,7 +5149,17 @@ async fn build_streams_from_files(
             }),
         );
         let merged = await_upstream(upstream, true).await;
-        return finish_streams(ctx, item_type, title, item_id, merged, false, 0).await;
+        return finish_streams(
+            ctx,
+            item_type,
+            title,
+            item_id,
+            merged,
+            false,
+            0,
+            policy.revision,
+        )
+        .await;
     }
 
     // Split-part annotation + ordering runs BEFORE the filters, because
@@ -4916,7 +5286,17 @@ async fn build_streams_from_files(
             }),
         );
         let merged = await_upstream(upstream, true).await;
-        return finish_streams(ctx, item_type, title, item_id, merged, true, matched.len()).await;
+        return finish_streams(
+            ctx,
+            item_type,
+            title,
+            item_id,
+            merged,
+            true,
+            matched.len(),
+            policy.revision,
+        )
+        .await;
     }
 
     // Rank with the SAME preference the filter uses. `stream_sort_score(..., "auto")`
@@ -5184,7 +5564,17 @@ async fn build_streams_from_files(
             "kept": built, "upstream": upstream_count,
         }),
     );
-    finish_streams(ctx, item_type, title, item_id, streams, false, matched.len()).await
+    finish_streams(
+        ctx,
+        item_type,
+        title,
+        item_id,
+        streams,
+        false,
+        matched.len(),
+        policy.revision,
+    )
+    .await
 }
 
 /// Final assembly, exactly like `backend.php:18206-18244`:
@@ -5285,8 +5675,15 @@ fn stream_cache_key(
     base_url: &str,
     config_fp: &str,
     scope: &str,
+    policy_revision: u64,
 ) -> String {
-    format!("v9|{}|{}|{}|{}|{}", item_type, item_id, base_url, config_fp, scope)
+    // The policy revision is part of the key: a newly published origin policy
+    // must not be hidden by a list frozen under the previous revision. The old
+    // fields stay in the same positions so existing key-shape assertions hold.
+    format!(
+        "v9|{}|{}|{}|{}|{}|policy-{}",
+        item_type, item_id, base_url, config_fp, scope, policy_revision
+    )
 }
 
 /// Place the per-answer rows above a finished stream list.
@@ -5343,6 +5740,7 @@ async fn finish_streams(
     mut streams: Vec<Value>,
     filtered: bool,
     files_before_filter: usize,
+    policy_revision: u64,
 ) -> Response {
     streams.sort_by_key(stream_res_rank);
     let mut seen_final = std::collections::HashSet::new();
@@ -5387,6 +5785,7 @@ async fn finish_streams(
                 &ctx.base_url,
                 &ctx.config_fp,
                 &stream_cache_scope(ctx),
+                policy_revision,
             ),
             &serde_json::json!({"streams": &streams}),
             STREAM_CACHE_TTL,
@@ -8096,8 +8495,11 @@ async fn extra_episode_videos(
     if title.trim().is_empty() || (gaps.is_empty() && ceiling.is_none()) {
         return Vec::new();
     }
+    // The same origin policy snapshot as `/stream`; the revision is part of the
+    // gap-fill cache key so a new policy cannot hide behind an old video list.
+    let policy = crate::match_policy::snapshot().await;
 
-    let ckey = format!("{post_id}|{title}|{year}");
+    let ckey = format!("{post_id}|{title}|{year}|policy-{}", policy.revision);
     if let Some(hit) = crate::cache::get("series_extra", &ckey) {
         if let Some(list) = hit.get("videos").and_then(|v| v.as_array()) {
             return list.clone();
@@ -8133,7 +8535,7 @@ async fn extra_episode_videos(
                 if !hole && !(newer && tail < MAX_TAIL_EPISODES) {
                     continue;
                 }
-                if !crate::matcher::series_file_matches_title(
+                if !crate::matcher::series_file_matches_title_with_policy_short(
                     &row.title,
                     title,
                     key.0,
@@ -8141,6 +8543,7 @@ async fn extra_episode_videos(
                     year,
                     &row.caption,
                     &[],
+                    &policy,
                 ) {
                     continue;
                 }
@@ -11927,25 +12330,40 @@ mod tests {
 
     #[test]
     fn stream_cache_key_is_per_effective_config() {
-        let a = stream_cache_key("movie", "tt1", "http://h", "aaaa", "public|");
-        let b = stream_cache_key("movie", "tt1", "http://h", "bbbb", "public|");
+        let a = stream_cache_key("movie", "tt1", "http://h", "aaaa", "public|", 0);
+        let b = stream_cache_key("movie", "tt1", "http://h", "bbbb", "public|", 0);
         assert_ne!(a, b);
         assert!(a.starts_with("v9|"));
     }
 
     #[test]
     fn stream_cache_key_separates_bare_public_and_local_node() {
-        let bare = stream_cache_key("movie", "tt1", "http://h", "d", "bare|");
-        let public = stream_cache_key("movie", "tt1", "http://h", "d", "public|");
+        let bare = stream_cache_key("movie", "tt1", "http://h", "d", "bare|", 0);
+        let public = stream_cache_key("movie", "tt1", "http://h", "d", "public|", 0);
         let local = stream_cache_key(
             "movie",
             "tt1",
             "http://h",
             "d",
             "public|http://127.0.0.1:8088",
+            0,
         );
         assert_ne!(bare, public);
         assert_ne!(public, local);
+    }
+
+    #[test]
+    fn stream_cache_key_separates_policy_revisions() {
+        let r7 = stream_cache_key("series", "tt41427617:1:1", "http://h", "d", "public|", 7);
+        let r8 = stream_cache_key("series", "tt41427617:1:1", "http://h", "d", "public|", 8);
+        assert_ne!(
+            r7, r8,
+            "a newly published policy revision must not hit the previous list"
+        );
+        assert!(r7.ends_with("|policy-7"));
+        assert!(r8.ends_with("|policy-8"));
+        // The zero-revision (no policy) key keeps the previous field order.
+        assert!(stream_cache_key("movie", "tt1", "http://h", "d", "public|", 0).starts_with("v9|movie|tt1|http://h|d|public||policy-0"));
     }
 
     #[test]
@@ -13385,8 +13803,9 @@ mod tests {
     #[test]
     fn aka_search_runs_when_title_results_are_all_unmatched() {
         use crate::wp_data::WpFile;
+        let empty = crate::match_policy::MatchPolicy::default();
         assert!(
-            title_results_need_aka("movie", &[], "Superstition", "2011", "Khurafat"),
+            title_results_need_aka("movie", &[], "Superstition", "2011", "Khurafat", 0, 0, &empty),
             "an empty title search must still try the alternate title"
         );
         let wrong = vec![WpFile {
@@ -13394,7 +13813,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            title_results_need_aka("movie", &wrong, "Superstition", "2011", "Khurafat"),
+            title_results_need_aka("movie", &wrong, "Superstition", "2011", "Khurafat", 0, 0, &empty),
             "rows matching neither title nor aka must trigger the alternate-title search"
         );
         let aka_named = vec![WpFile {
@@ -13402,11 +13821,11 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            !title_results_need_aka("movie", &aka_named, "Superstition", "2011", "Khurafat"),
+            !title_results_need_aka("movie", &aka_named, "Superstition", "2011", "Khurafat", 0, 0, &empty),
             "files already matching the aka need no extra search"
         );
         assert!(
-            !title_results_need_aka("movie", &wrong, "Superstition", "2011", ""),
+            !title_results_need_aka("movie", &wrong, "Superstition", "2011", "", 0, 0, &empty),
             "without an aka there is nothing new to search"
         );
         let good = vec![WpFile {
@@ -13414,7 +13833,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            !title_results_need_aka("movie", &good, "Evil Eye", "2026", "Ain"),
+            !title_results_need_aka("movie", &good, "Evil Eye", "2026", "Ain", 0, 0, &empty),
             "a usable title match must not pay for an extra origin call"
         );
         let aka_file = vec![WpFile {
@@ -13422,12 +13841,189 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            !title_results_need_aka("movie", &aka_file, "Evil Eye", "2026", "Ain"),
+            !title_results_need_aka("movie", &aka_file, "Evil Eye", "2026", "Ain", 0, 0, &empty),
             "rows already matched through aka need no extra search"
         );
         assert!(
-            !title_results_need_aka("series", &wrong, "Superstition", "2011", "Khurafat"),
-            "the series path keeps its existing files.is_empty() gate"
+            !title_results_need_aka("series", &wrong, "Superstition", "2011", "Khurafat", 0, 0, &empty),
+            "with no requested episode the series path keeps its files.is_empty() gate"
         );
+    }
+
+    #[test]
+    fn series_aka_gate_no_longer_skips_non_empty_non_covering_list() {
+        use crate::wp_data::WpFile;
+        let policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "revision": 7,
+                "profiles": [
+                    {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
+                ]
+            }"#,
+        )
+        .expect("valid policy");
+        // The origin's primary title search is a page of the WHOLE show: these
+        // rows are for E06-E24 only, so S01E01 is not covered.
+        let other_episodes = vec![
+            WpFile {
+                title: "Yunchu's.Vengeance.2026.S01E06.720p.mkv".to_string(),
+                ..Default::default()
+            },
+            WpFile {
+                title: "Yunchu's.Vengeance.2026.S01E18.720p.mkv".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert!(
+            title_results_need_aka(
+                "series",
+                &other_episodes,
+                "Yunchu's Vengeance",
+                "2026",
+                "Yunchus Vengeance",
+                1,
+                1,
+                &policy
+            ),
+            "a non-empty page that does not carry the requested episode must not skip the alternate-title search"
+        );
+        // A row that DOES carry S01E01 (policy alias spelling) covers the request.
+        let covering = vec![WpFile {
+            title: "Yunchus.Vengeance.2026.S01E01.720p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            !title_results_need_aka(
+                "series",
+                &covering,
+                "Yunchu's Vengeance",
+                "2026",
+                "Yunchus Vengeance",
+                1,
+                1,
+                &policy
+            ),
+            "a covering S01E01 candidate must suppress the extra search"
+        );
+        // Without any policy the alias spelling still fails the old matcher, so
+        // with an unrelated aka the gate still asks for the alternate search —
+        // the policy only ADDS the alias path.
+        let empty = crate::match_policy::MatchPolicy::default();
+        assert!(title_results_need_aka(
+            "series",
+            &covering,
+            "Yunchu's Vengeance",
+            "2026",
+            "Khurafat",
+            1,
+            1,
+            &empty
+        ));
+    }
+
+    #[test]
+    fn policy_origin_aliases_excludes_the_primary_spellings_and_dedupes() {
+        let policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "profiles": [
+                    {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
+                ]
+            }"#,
+        )
+        .expect("valid policy");
+        assert_eq!(
+            policy_origin_aliases(&policy, "Yunchu's Vengeance", "", "2026"),
+            vec!["Yunchus Vengeance".to_string()]
+        );
+        // The canonical title is never returned as an "alias" search.
+        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "Yunchu's Vengeance", "2026")
+            .iter()
+            .all(|a| a != "Yunchu's Vengeance"));
+        // Same alias through title and aka is probed once.
+        assert_eq!(
+            policy_origin_aliases(&policy, "Yunchu's Vengeance", "Yunchu's Vengeance", "2026"),
+            vec!["Yunchus Vengeance".to_string()]
+        );
+        // Wrong year: no alias to search.
+        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "", "2025").is_empty());
+        // Empty policy: no alias origin search is ever spent.
+        let empty = crate::match_policy::MatchPolicy::default();
+        assert!(policy_origin_aliases(&empty, "Yunchu's Vengeance", "", "2026").is_empty());
+    }
+
+    #[test]
+    fn request_coverage_counts_only_the_requested_series_episode() {
+        use crate::wp_data::WpFile;
+        let policy = crate::match_policy::MatchPolicy::parse(
+            br#"{
+                "schema": 1,
+                "profiles": [
+                    {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
+                ]
+            }"#,
+        )
+        .expect("valid policy");
+        let e06 = vec![WpFile {
+            title: "Yunchus.Vengeance.2026.S01E06.720p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            !candidates_cover_request(
+                "series",
+                &e06,
+                "Yunchu's Vengeance",
+                "",
+                "2026",
+                1,
+                1,
+                &policy
+            ),
+            "another episode does not cover S01E01"
+        );
+        let e01 = vec![WpFile {
+            title: "Yunchus.Vengeance.2026.S01E01.720p.mkv".to_string(),
+            ..Default::default()
+        }];
+        assert!(candidates_cover_request(
+            "series",
+            &e01,
+            "Yunchu's Vengeance",
+            "",
+            "2026",
+            1,
+            1,
+            &policy
+        ));
+        // A movie is covered by the film's title/year through the same policy.
+        let film = vec![WpFile {
+            title: "XYZGroup.Yunchus.Vengeance.2026.1080p.mkv".to_string(),
+            ..Default::default()
+        }];
+        let group_policy = crate::match_policy::MatchPolicy::parse(
+            br#"{"schema": 1, "release_groups": ["XYZGroup"]}"#,
+        )
+        .expect("valid policy");
+        assert!(candidates_cover_request(
+            "movie",
+            &film,
+            "Yunchus Vengeance",
+            "",
+            "2026",
+            0,
+            0,
+            &group_policy
+        ));
+        assert!(!candidates_cover_request(
+            "movie",
+            &film,
+            "Yunchus Vengeance",
+            "",
+            "2026",
+            0,
+            0,
+            &crate::match_policy::MatchPolicy::default()
+        ));
     }
 }

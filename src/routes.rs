@@ -3463,10 +3463,9 @@ async fn handle_post_stream(
     let mut title = crate::wp_data::post_title(&post);
     let mut year = crate::wp_data::post_year(&post);
     // Step 2b: the `media_ids_idx` ROW is the fallback when the id is not a real
-    // WordPress post (pseudo ids `9000000000+`, e.g. `pm:post:9001801064`). It
-    // also carries the ALTERNATE title — which is exactly what makes
-    // "Khurafat: Perjanjian Syaitan" playable while the origin indexes it as
-    // "Superstition" (backend.php's AKA chain).
+    // WordPress post (pseudo ids `9000000000+`, e.g. `pm:post:9001801064`).
+    // The legacy `aka` field is NOT an alias source for stream matching/search:
+    // `match_policy.aliases` is the one editable alias source.
     if title.is_empty() {
         title = jstr(&row, "title");
     }
@@ -3475,10 +3474,6 @@ async fn handle_post_stream(
         if year.is_empty() {
             year = jstr(&row, "release_year");
         }
-    }
-    let mut aka = jstr(&row, "aka");
-    if title.is_empty() && !aka.is_empty() {
-        title = std::mem::take(&mut aka);
     }
     // The id the upstream episode-name lookup asks about. Only the `media_ids_idx`
     // row knows it for a post id; an empty value simply means "no evidence"
@@ -3550,12 +3545,6 @@ async fn handle_post_stream(
         // call: the origin answers newest-first and truncates a long list).
         crate::wp_data::fetch_post_files_paged(&post_id, 200, 600, 3).await
     };
-    if files.is_empty() && !aka.is_empty() {
-        // Nothing at all yet: the alternate title may be the one the origin uses.
-        let kind0 = if is_series { "series" } else { "movie" };
-        let (_, _, f2) = crate::wp_data::stream_files_by_title(kind0, &aka, &year, item_id).await;
-        files = f2;
-    }
     // A PSEUDO id owns no files of its own.
     //
     // `pm:post:9296788885` is a `media_ids_idx` row (`9000000000 + imdb`), not a
@@ -3589,7 +3578,6 @@ async fn handle_post_stream(
         if is_series { "series" } else { "movie" },
         policy,
         &title,
-        &aka,
         &year,
         eff_season,
         eff_episode,
@@ -3603,7 +3591,6 @@ async fn handle_post_stream(
         item_id,
         &title,
         &year,
-        &aka,
         &imdb_id,
         files,
         eff_season,
@@ -3722,7 +3709,6 @@ async fn build_policy_episode_alias_streams(
             item_id,
             alias,
             &plan.year,
-            "",
             episode_media_id,
             files,
             plan.season,
@@ -3750,7 +3736,6 @@ async fn build_policy_episode_alias_streams(
         item_id,
         last_alias.unwrap_or(""),
         &plan.year,
-        "",
         episode_media_id,
         Vec::new(),
         plan.season,
@@ -4321,6 +4306,8 @@ async fn handle_external_stream(
     if year.is_empty() {
         year = jstr(&row, "release_year");
     }
+    // Legacy metadata only (identity-memory round-trip); never a stream match
+    // or title-search source anymore. `match_policy.aliases` is the alias source.
     let mut aka = jstr(&row, "aka");
     // The episode-name lookup asks about the IMDb id when the row knows one —
     // the PHP's `$imdbId !== '' ? $imdbId : $itemId` (backend.php:17084). A
@@ -4451,7 +4438,6 @@ async fn handle_external_stream(
                         item_id,
                         &t,
                         &year,
-                        &aka,
                         &episode_media_id,
                         by_id_files,
                         season,
@@ -4624,19 +4610,6 @@ async fn handle_external_stream(
     if year.is_empty() && !resolved_year.is_empty() {
         year = resolved_year;
     }
-    // AKA fallback: "Superstition" finds nothing, "Khurafat" finds the files.
-    // The title search can also answer with a non-empty set of DIFFERENT films
-    // (same title, wrong year/garbage rows); that is not a reason to skip the
-    // alternate-title rung.
-    let (aka_season, aka_episode) = effective_season_episode(kind == "series", season, episode);
-    if title_results_need_aka(kind, &files, &title, &year, &aka, aka_season, aka_episode, policy) {
-        let (r2, _, f2) = crate::wp_data::stream_files_by_title(kind, &aka, &year, item_id).await;
-        if !f2.is_empty() {
-            files = f2;
-            resolved = r2.clone();
-            title = if r2.is_empty() { aka.clone() } else { r2 };
-        }
-    }
     // Clean keyword fallback: if title with symbols/decorations returned no files,
     // retry with cleaned title (e.g. without punctuation / trailing type tags).
     if files.is_empty() {
@@ -4695,17 +4668,15 @@ async fn handle_external_stream(
         title = resolved;
     }
 
-    // POLICY ALIASES: extra origin TITLE searches, only when every primary rung
-    // above (primary title, aka, clean keyword, id probe) still leaves the
-    // requested episode (series) or the film (movie) uncovered. A non-empty
-    // primary page for OTHER episodes is not coverage.
+    // POLICY ALIASES: extra origin TITLE searches from the editable policy
+    // snapshot (`match_policy.aliases` / episode aliases), after the primary
+    // title rungs above. The legacy `aka` field is never a search/alias source.
     let (alias_season, alias_episode) =
         effective_season_episode(kind == "series", season, episode);
     let alias_hit = policy_alias_title_search_if_uncovered(
         kind,
         policy,
         &title,
-        &aka,
         &year,
         alias_season,
         alias_episode,
@@ -4806,7 +4777,6 @@ async fn handle_external_stream(
             item_id,
             &title,
             &year,
-            &aka,
             &episode_media_id,
             files,
             eff_season,
@@ -4833,34 +4803,26 @@ struct PolicyAliasHit {
     files: Vec<crate::wp_data::WpFile>,
 }
 
-/// Aliases to try as origin search keywords: policy aliases for the canonical
-/// title and (when present) for the catalogue's alternate title.
+/// Aliases to try as origin search keywords: ONLY `match_policy.aliases` for
+/// the canonical title (+ its year).
 ///
-/// Spellings already searched (the title and `aka`, compared through the
+/// Spellings already searched (the primary title, compared through the
 /// matcher's own title normaliser) are excluded, as are duplicates between
-/// profiles. The returned strings keep the origin's casing.
+/// profiles. The legacy `aka` field is never an alias source. The returned
+/// strings keep the origin's casing.
 fn policy_origin_aliases(
     policy: &crate::match_policy::MatchPolicy,
     title: &str,
-    aka: &str,
     year: &str,
 ) -> Vec<String> {
     let title_key = crate::matcher::norm_title_for_match(title);
-    let aka_key = crate::matcher::norm_title_for_match(aka);
     let mut skip: Vec<String> = Vec::new();
     if !title_key.is_empty() {
         skip.push(title_key);
     }
-    if !aka_key.is_empty() {
-        skip.push(aka_key);
-    }
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for alias in policy
-        .aliases_for(title, year)
-        .into_iter()
-        .chain(policy.aliases_for(aka, year))
-    {
+    for alias in policy.aliases_for(title, year) {
         let alias = alias.trim();
         if alias.is_empty() {
             continue;
@@ -4878,14 +4840,14 @@ fn policy_origin_aliases(
 
 /// Does `files` contain at least one candidate that covers this request under
 /// the policy-aware matcher (the requested episode for a series; title + year
-/// for a movie)? Used ONLY to decide whether an alias origin search is worth
-/// spending — the final list is still built by the matcher.
+/// for a movie)? The matcher's own target set is the primary title plus
+/// `match_policy.aliases` (and policy episode aliases where applicable); the
+/// legacy `aka` field is not OR-ed in.
 #[allow(clippy::too_many_arguments)]
 fn candidates_cover_request(
     kind: &str,
     files: &[crate::wp_data::WpFile],
     title: &str,
-    aka: &str,
     year: &str,
     season: i32,
     episode: i32,
@@ -4902,15 +4864,12 @@ fn candidates_cover_request(
         files.iter().any(|f| {
             crate::matcher::series_file_matches_title_with_policy(
                 f.title_for_match(), title, season, episode, year, &f.caption, &[], &[], policy,
-            ) || (!aka.trim().is_empty()
-                && crate::matcher::series_file_matches_title_with_policy(
-                    f.title_for_match(), aka, season, episode, year, &f.caption, &[], &[], policy,
-                ))
+            )
         })
     } else {
         files.iter().any(|f| {
             crate::matcher::movie_file_matches_title_with_policy(
-                f.title_for_match(), title, year, &f.caption, aka, policy,
+                f.title_for_match(), title, year, &f.caption, policy,
             )
         })
     }
@@ -4925,19 +4884,19 @@ fn candidates_cover_request(
 /// releases). At most [`MAX_POLICY_ALIAS_SEARCHES`] aliases are probed. The
 /// origin search passes the alias as the TITLE (never an id) and the alias is
 /// NOT adopted as the canonical title: the matcher keeps the original target
-/// and loops the policy aliases itself (see `matcher::*_with_policy`).
+/// and loops the policy aliases itself (see `matcher::*_with_policy`). No
+/// legacy `aka` value is consulted.
 #[allow(clippy::too_many_arguments)]
 async fn policy_alias_title_search_if_uncovered(
     kind: &str,
     policy: &crate::match_policy::MatchPolicy,
     title: &str,
-    aka: &str,
     year: &str,
     season: i32,
     episode: i32,
     _files: &[crate::wp_data::WpFile],
 ) -> Option<PolicyAliasHit> {
-    let aliases = policy_origin_aliases(policy, title, aka, year);
+    let aliases = policy_origin_aliases(policy, title, year);
     let mut hit: Option<PolicyAliasHit> = None;
     for alias in aliases.into_iter().take(MAX_POLICY_ALIAS_SEARCHES) {
         let (_, resolved_year, found) =
@@ -4945,7 +4904,7 @@ async fn policy_alias_title_search_if_uncovered(
         if found.is_empty() {
             continue;
         }
-        let covers = candidates_cover_request(kind, &found, title, aka, year, season, episode, policy);
+        let covers = candidates_cover_request(kind, &found, title, year, season, episode, policy);
         let entry = hit.get_or_insert_with(|| PolicyAliasHit {
             aliases: Vec::new(),
             resolved_year: String::new(),
@@ -4992,57 +4951,6 @@ fn merge_policy_alias_hit(
         }
         files.extend(hit.files);
     }
-}
-
-/// When to spend the extra origin title search for the alternate title.
-///
-/// `aka` is carried on `media_ids_idx` rows; a title search can return files for
-/// a different film with the same name. For movies, check the actual matcher
-/// result instead of only `files.is_empty()` (the old gate) so the alternate
-/// title still runs when the primary search answered with non-matching rows.
-///
-/// For a SERIES the primary title search returns a page of the WHOLE show, not
-/// the requested episode: 19 rows for E06-E24 must not suppress the alternate
-/// title (or a policy alias) when E01 is still missing. The gate therefore asks
-/// whether any candidate matches THIS series and the requested season/episode
-/// (under the policy-aware matcher, so an alias spelling counts as coverage).
-/// With no requested episode there is no coverage question, so the old
-/// empty-only gate is kept.
-#[allow(clippy::too_many_arguments)]
-fn title_results_need_aka(
-    kind: &str,
-    files: &[crate::wp_data::WpFile],
-    title: &str,
-    year: &str,
-    aka: &str,
-    season: i32,
-    episode: i32,
-    policy: &crate::match_policy::MatchPolicy,
-) -> bool {
-    if aka.is_empty() {
-        return false;
-    }
-    if files.is_empty() {
-        return true;
-    }
-    if kind == "movie" {
-        return !files.iter().any(|f| {
-            crate::matcher::movie_file_matches_title_with_policy(
-                f.title_for_match(), title, year, &f.caption, aka, policy,
-            )
-        });
-    }
-    if episode <= 0 {
-        return false;
-    }
-    let season = season.max(1);
-    !files.iter().any(|f| {
-        crate::matcher::series_file_matches_title_with_policy(
-            f.title_for_match(), title, season, episode, year, &f.caption, &[], &[], policy,
-        ) || crate::matcher::series_file_matches_title_with_policy(
-            f.title_for_match(), aka, season, episode, year, &f.caption, &[], &[], policy,
-        )
-    })
 }
 
 /// Does the origin's by-id page actually carry the requested episode?
@@ -5191,7 +5099,6 @@ async fn build_streams_from_files(
     item_id: &str,
     title: &str,
     year: &str,
-    aka: &str,
     episode_media_id: &str,
     files: Vec<crate::wp_data::WpFile>,
     season: i32,
@@ -5246,30 +5153,36 @@ async fn build_streams_from_files(
                     title,
                     year,
                     &f.caption,
-                    aka,
                     policy,
                 )
             }
         })
         .cloned()
         .collect();
-    // Last resort for a renamed film: match the files against the ALTERNATE
-    // title only ("Khurafat: Perjanjian Syaitan" vs the indexed "Superstition").
-    if matched.is_empty() && !is_series && !aka.is_empty() && aka != title {
-        matched = files
-            .iter()
-            .filter(|f| {
-                crate::matcher::movie_file_matches_title_with_policy(
-                    f.title_for_match(),
-                    aka,
-                    year,
-                    &f.caption,
-                    title,
-                    policy,
-                )
-            })
-            .cloned()
-            .collect();
+    // Last resort for a renamed film: when the primary title (and its policy
+    // aliases tried as alternate-title inputs) matched nothing, try each alias
+    // as the searched title with the original as its alternate input. This is
+    // the old AKA fallback semantics using `match_policy.aliases` only.
+    if matched.is_empty() && !is_series {
+        let aliases = policy.aliases_for(title, year);
+        if !aliases.is_empty() {
+            matched = files
+                .iter()
+                .filter(|f| {
+                    aliases.iter().any(|alias| {
+                        crate::matcher::movie_file_matches_title_with_policy_alias_target(
+                            f.title_for_match(),
+                            alias,
+                            year,
+                            &f.caption,
+                            title,
+                            policy,
+                        )
+                    })
+                })
+                .cloned()
+                .collect();
+        }
     }
     // Exact year beats the ±1 rescue window: a same-name film released a year
     // apart must not ride along ("Dhoom Dhaam" 2025 serving the 2024 rip). The
@@ -13981,124 +13894,67 @@ mod tests {
     }
 
     #[test]
-    fn aka_search_runs_when_title_results_are_all_unmatched() {
+    fn policy_aliases_replace_the_legacy_aka_alias_source() {
         use crate::wp_data::WpFile;
-        let empty = crate::match_policy::MatchPolicy::default();
-        assert!(
-            title_results_need_aka("movie", &[], "Superstition", "2011", "Khurafat", 0, 0, &empty),
-            "an empty title search must still try the alternate title"
-        );
-        let wrong = vec![WpFile {
-            title: "Something.Else.2011.1080p.mkv".to_string(),
-            ..Default::default()
-        }];
-        assert!(
-            title_results_need_aka("movie", &wrong, "Superstition", "2011", "Khurafat", 0, 0, &empty),
-            "rows matching neither title nor aka must trigger the alternate-title search"
-        );
-        let aka_named = vec![WpFile {
+        // The migrated "Superstition" -> "Khurafat Perjanjian Syaitan" case.
+        let file = vec![WpFile {
             title: "Khurafat.Perjanjian.Syaitan.2011.1080p.mkv".to_string(),
             ..Default::default()
         }];
-        assert!(
-            !title_results_need_aka("movie", &aka_named, "Superstition", "2011", "Khurafat", 0, 0, &empty),
-            "files already matching the aka need no extra search"
-        );
-        assert!(
-            !title_results_need_aka("movie", &wrong, "Superstition", "2011", "", 0, 0, &empty),
-            "without an aka there is nothing new to search"
-        );
-        let good = vec![WpFile {
-            title: "Evil.Eye.2026.1080p.mkv".to_string(),
-            ..Default::default()
-        }];
-        assert!(
-            !title_results_need_aka("movie", &good, "Evil Eye", "2026", "Ain", 0, 0, &empty),
-            "a usable title match must not pay for an extra origin call"
-        );
-        let aka_file = vec![WpFile {
-            title: "Ain.2026.1080p.mkv".to_string(),
-            ..Default::default()
-        }];
-        assert!(
-            !title_results_need_aka("movie", &aka_file, "Evil Eye", "2026", "Ain", 0, 0, &empty),
-            "rows already matched through aka need no extra search"
-        );
-        assert!(
-            !title_results_need_aka("series", &wrong, "Superstition", "2011", "Khurafat", 0, 0, &empty),
-            "with no requested episode the series path keeps its files.is_empty() gate"
-        );
-    }
-
-    #[test]
-    fn series_aka_gate_no_longer_skips_non_empty_non_covering_list() {
-        use crate::wp_data::WpFile;
+        let empty = crate::match_policy::MatchPolicy::default();
+        // Empty policy: an old aka string can no longer expand an alias; the
+        // route helpers do not even accept one (they take the policy only).
+        assert!(policy_origin_aliases(&empty, "Superstition", "2011").is_empty());
+        assert!(!candidates_cover_request(
+            "movie",
+            &file,
+            "Superstition",
+            "2011",
+            0,
+            0,
+            &empty
+        ));
+        // Sanity: the legacy low-level matcher would still accept an aka, so
+        // the alias absence above is the route seam doing its job.
+        assert!(crate::matcher::movie_file_matches_title(
+            &file[0].title,
+            "Superstition",
+            "2011",
+            "",
+            "Khurafat Perjanjian Syaitan"
+        ));
+        // Migrating the same value into match_policy.aliases restores exactly
+        // the old search/matcher behavior without any aka input.
         let policy = crate::match_policy::MatchPolicy::parse(
             br#"{
                 "schema": 1,
-                "revision": 7,
-                "profiles": [
-                    {"title": "Yunchu's Vengeance", "year": 2026, "aliases": ["Yunchus Vengeance"]}
-                ]
+                "profiles": [{
+                    "title": "Superstition",
+                    "year": 2011,
+                    "aliases": ["Khurafat Perjanjian Syaitan"]
+                }]
             }"#,
         )
         .expect("valid policy");
-        // The origin's primary title search is a page of the WHOLE show: these
-        // rows are for E06-E24 only, so S01E01 is not covered.
-        let other_episodes = vec![
-            WpFile {
-                title: "Yunchu's.Vengeance.2026.S01E06.720p.mkv".to_string(),
-                ..Default::default()
-            },
-            WpFile {
-                title: "Yunchu's.Vengeance.2026.S01E18.720p.mkv".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert!(
-            title_results_need_aka(
-                "series",
-                &other_episodes,
-                "Yunchu's Vengeance",
-                "2026",
-                "Yunchus Vengeance",
-                1,
-                1,
-                &policy
-            ),
-            "a non-empty page that does not carry the requested episode must not skip the alternate-title search"
+        assert_eq!(
+            policy_origin_aliases(&policy, "Superstition", "2011"),
+            vec!["Khurafat Perjanjian Syaitan".to_string()]
         );
-        // A row that DOES carry S01E01 (policy alias spelling) covers the request.
-        let covering = vec![WpFile {
-            title: "Yunchus.Vengeance.2026.S01E01.720p.mkv".to_string(),
-            ..Default::default()
-        }];
-        assert!(
-            !title_results_need_aka(
-                "series",
-                &covering,
-                "Yunchu's Vengeance",
-                "2026",
-                "Yunchus Vengeance",
-                1,
-                1,
-                &policy
-            ),
-            "a covering S01E01 candidate must suppress the extra search"
-        );
-        // Without any policy the alias spelling still fails the old matcher, so
-        // with an unrelated aka the gate still asks for the alternate search —
-        // the policy only ADDS the alias path.
-        let empty = crate::match_policy::MatchPolicy::default();
-        assert!(title_results_need_aka(
-            "series",
-            &covering,
-            "Yunchu's Vengeance",
-            "2026",
-            "Khurafat",
-            1,
-            1,
-            &empty
+        assert!(candidates_cover_request(
+            "movie",
+            &file,
+            "Superstition",
+            "2011",
+            0,
+            0,
+            &policy
+        ));
+        assert!(crate::matcher::movie_file_matches_title_with_policy(
+            &file[0].title,
+            "Superstition",
+            "2011",
+            "",
+            &policy
         ));
     }
 
@@ -14114,23 +13970,18 @@ mod tests {
         )
         .expect("valid policy");
         assert_eq!(
-            policy_origin_aliases(&policy, "Yunchu's Vengeance", "", "2026"),
+            policy_origin_aliases(&policy, "Yunchu's Vengeance", "2026"),
             vec!["Yunchus Vengeance".to_string()]
         );
         // The canonical title is never returned as an "alias" search.
-        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "Yunchu's Vengeance", "2026")
+        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "2026")
             .iter()
             .all(|a| a != "Yunchu's Vengeance"));
-        // Same alias through title and aka is probed once.
-        assert_eq!(
-            policy_origin_aliases(&policy, "Yunchu's Vengeance", "Yunchu's Vengeance", "2026"),
-            vec!["Yunchus Vengeance".to_string()]
-        );
         // Wrong year: no alias to search.
-        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "", "2025").is_empty());
+        assert!(policy_origin_aliases(&policy, "Yunchu's Vengeance", "2025").is_empty());
         // Empty policy: no alias origin search is ever spent.
         let empty = crate::match_policy::MatchPolicy::default();
-        assert!(policy_origin_aliases(&empty, "Yunchu's Vengeance", "", "2026").is_empty());
+        assert!(policy_origin_aliases(&empty, "Yunchu's Vengeance", "2026").is_empty());
     }
 
     #[test]
@@ -14154,7 +14005,6 @@ mod tests {
                 "series",
                 &e06,
                 "Yunchu's Vengeance",
-                "",
                 "2026",
                 1,
                 1,
@@ -14170,7 +14020,6 @@ mod tests {
             "series",
             &e01,
             "Yunchu's Vengeance",
-            "",
             "2026",
             1,
             1,
@@ -14189,7 +14038,6 @@ mod tests {
             "movie",
             &film,
             "Yunchus Vengeance",
-            "",
             "2026",
             0,
             0,
@@ -14199,10 +14047,20 @@ mod tests {
             "movie",
             &film,
             "Yunchus Vengeance",
-            "",
             "2026",
             0,
             0,
+            &crate::match_policy::MatchPolicy::default()
+        ));
+        // The alias spelling is accepted only through the policy; an empty
+        // policy + no alias does NOT expand the old aka-style spelling.
+        assert!(!candidates_cover_request(
+            "series",
+            &e01,
+            "Yunchu's Vengeance",
+            "2026",
+            1,
+            1,
             &crate::match_policy::MatchPolicy::default()
         ));
     }
@@ -14253,7 +14111,6 @@ mod tests {
             file,
             &plan.aliases[0],
             &plan.year,
-            "",
             "",
             &policy,
         ));
@@ -14369,14 +14226,12 @@ mod tests {
             "Yunchu's Vengeance",
             "2026",
             "",
-            "",
             &policy,
         ));
         assert!(!crate::matcher::movie_file_matches_title_with_policy(
             &mf.title,
             "Yunchu's Vengeance",
             "2026",
-            "",
             "",
             &policy,
         ));

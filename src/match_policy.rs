@@ -194,8 +194,10 @@ impl MatchPolicy {
         Ok(())
     }
 
-    /// Trim, drop empties, dedupe (case-insensitively) and drop aliases that
-    /// add nothing over the title they belong to.
+    /// Trim, drop empties and dedupe (case-insensitively). An alias equal to
+    /// the title is kept: legacy `aka` data can contain it and it still feeds
+    /// the matcher's alternate-title prefix rules (the origin alias search
+    /// skips duplicate primary spellings separately).
     ///
     /// Episode entries are normalized too: `media_type` is lowercased and must
     /// be `movie` or `series`; `season` must be >= 0 and `episode` >= 1; empty
@@ -217,7 +219,6 @@ impl MatchPolicy {
             if title.is_empty() {
                 continue;
             }
-            let title_key = title_lookup_key(title);
             let mut aliases: Vec<String> = Vec::new();
             let mut seen_aliases: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
@@ -227,7 +228,7 @@ impl MatchPolicy {
                     continue;
                 }
                 let key = title_lookup_key(a);
-                if key.is_empty() || key == title_key || !seen_aliases.insert(key) {
+                if key.is_empty() || !seen_aliases.insert(key) {
                     continue;
                 }
                 aliases.push(a.to_string());
@@ -930,9 +931,10 @@ mod tests {
         assert_eq!(p.release_groups, vec!["Group"]);
         assert_eq!(p.profiles.len(), 1);
         assert_eq!(p.profiles[0].title, "Some Title");
-        // Deduped case-insensitively; the alias normalized-equal to the title
-        // adds nothing and is dropped; the genuinely different one stays.
-        assert_eq!(p.profiles[0].aliases, vec!["Alias"]);
+        // Deduped case-insensitively. The title-equal alias is kept because the
+        // legacy aka data contains such rows and the movie matcher uses it for
+        // alternate-title prefix rules; the genuinely different one stays.
+        assert_eq!(p.profiles[0].aliases, vec!["Some Title", "Alias"]);
     }
 
     #[test]

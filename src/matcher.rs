@@ -1897,46 +1897,60 @@ pub fn movie_file_matches_title(
 /// Policy-aware [`movie_file_matches_title()`].
 ///
 /// Peels configured `release_groups` prefixes off the START of the file title
-/// and then runs the existing movie matcher for the requested title (with its
-/// `searched_aka`) and, when it did not match, for each policy alias of the
-/// canonical title. The year/episode/title guards inside the existing matcher
-/// are untouched, so a release group can only remove a leading prefix — never
-/// relax the year check or the title equality. An empty policy is exactly the
-/// old single call.
+/// and then runs the existing movie matcher with the requested title and each
+/// policy alias of the canonical title as that matcher's alternate-title input.
+/// This preserves the old AKA prefix rules without reading the legacy `aka`
+/// column. A second pass over the requested files (when the first pass matched
+/// none) is handled by [`movie_file_matches_title_with_policy_alias_target`].
+///
+/// The year/episode/title guards inside the existing matcher are untouched, so
+/// a release group can only remove a leading prefix — never relax the year
+/// check or the title equality. An empty policy is the old single call with an
+/// empty aka.
 pub fn movie_file_matches_title_with_policy(
     file_title: &str,
     searched_title: &str,
     searched_year: &str,
     file_caption: &str,
-    searched_aka: &str,
     policy: &crate::match_policy::MatchPolicy,
 ) -> bool {
     let stripped =
         crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
-    if movie_file_matches_title(
-        stripped,
-        searched_title,
-        searched_year,
-        file_caption,
-        searched_aka,
-    ) {
+    if movie_file_matches_title(stripped, searched_title, searched_year, file_caption, "") {
         return true;
     }
     for alias in policy.aliases_for(searched_title, searched_year) {
-        if movie_file_matches_title(stripped, &alias, searched_year, file_caption, searched_aka) {
+        if movie_file_matches_title(
+            stripped,
+            searched_title,
+            searched_year,
+            file_caption,
+            &alias,
+        ) {
+            return true;
+        }
+        if movie_file_matches_title(stripped, &alias, searched_year, file_caption, "") {
             return true;
         }
     }
-    // An alternate title can itself be the canonical title of a policy profile.
-    if !searched_aka.is_empty() && searched_aka != searched_title {
-        for alias in policy.aliases_for(searched_aka, searched_year) {
-            if movie_file_matches_title(stripped, &alias, searched_year, file_caption, searched_title)
-            {
-                return true;
-            }
-        }
-    }
     false
+}
+
+/// The last-resort alternate-title pass used when no file matched the primary
+/// title (or its policy aliases). The alias becomes the searched title and the
+/// original title is its alternate input, preserving the old swapped-AKA
+/// prefix behaviour without reading the legacy `aka` column.
+pub fn movie_file_matches_title_with_policy_alias_target(
+    file_title: &str,
+    alias: &str,
+    searched_year: &str,
+    file_caption: &str,
+    primary_title: &str,
+    policy: &crate::match_policy::MatchPolicy,
+) -> bool {
+    let stripped =
+        crate::match_policy::strip_release_group_prefix(file_title, &policy.release_groups);
+    movie_file_matches_title(stripped, alias, searched_year, file_caption, primary_title)
 }
 
 /// True when a filename prefix is composed only of uploader/group/site words.
@@ -5332,14 +5346,12 @@ mod policy_match_tests {
             "Yunchus Vengeance",
             "2026",
             "",
-            "",
             &policy
         ));
         assert!(!movie_file_matches_title_with_policy(
             movie,
             "Yunchus Vengeance",
             "2026",
-            "",
             "",
             &MatchPolicy::default()
         ));
@@ -5349,14 +5361,12 @@ mod policy_match_tests {
             "Yunchus Vengeance",
             "2026",
             "",
-            "",
             &policy
         ));
         assert!(!movie_file_matches_title_with_policy(
             "XYZGroup.Yunchus.Vengeance.2022.1080p.mkv",
             "Yunchus Vengeance",
             "2026",
-            "",
             "",
             &policy
         ));
@@ -5446,20 +5456,50 @@ mod policy_match_tests {
                 series_file_matches_title_with_siblings(file, title, 1, 1, year, "", &[], &[])
             );
         }
-        for (file, title, year, aka) in [
-            ("Some.Film.2026.1080p.mkv", "Some Film", "2026", ""),
-            (
-                "Khurafat.Perjanjian.Syaitan.2011.1080p.mkv",
-                "Superstition",
-                "2011",
-                "Khurafat",
-            ),
-            ("Something.Else.2026.1080p.mkv", "Some Film", "2026", ""),
+        for (file, title, year) in [
+            ("Some.Film.2026.1080p.mkv", "Some Film", "2026"),
+            ("Something.Else.2026.1080p.mkv", "Some Film", "2026"),
         ] {
             assert_eq!(
-                movie_file_matches_title_with_policy(file, title, year, "", aka, &empty),
-                movie_file_matches_title(file, title, year, "", aka)
+                movie_file_matches_title_with_policy(file, title, year, "", &empty),
+                movie_file_matches_title(file, title, year, "", "")
             );
         }
+    }
+
+    #[test]
+    fn policy_aliases_replace_the_legacy_aka_input_for_stream_matching() {
+        let empty = MatchPolicy::default();
+        let file = "Khurafat.Perjanjian.Syaitan.2011.1080p.mkv";
+        // The legacy low-level matcher still supports the non-stream
+        // `searched_aka` argument for backcompat/tests.
+        assert!(movie_file_matches_title(
+            file,
+            "Superstition",
+            "2011",
+            "",
+            "Khurafat Perjanjian Syaitan"
+        ));
+        // The stream-facing policy-aware wrapper has no aka input: an empty
+        // policy does NOT expand a legacy alternate title anymore.
+        assert!(!movie_file_matches_title_with_policy(
+            file,
+            "Superstition",
+            "2011",
+            "",
+            &empty
+        ));
+        // The migrated policy alias produces the old aka behavior.
+        let policy = MatchPolicy::parse(
+            br#"{"schema":1,"profiles":[{"title":"Superstition","year":2011,"aliases":["Khurafat Perjanjian Syaitan"]}]}"#,
+        )
+        .expect("valid policy");
+        assert!(movie_file_matches_title_with_policy(
+            file,
+            "Superstition",
+            "2011",
+            "",
+            &policy
+        ));
     }
 }

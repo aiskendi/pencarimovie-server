@@ -5082,6 +5082,58 @@ fn parse_external_id(item_id: &str) -> Option<(&'static str, String, i32, i32)> 
     None
 }
 
+/// Collapse rows that describe the same Telegram file (same `short_code`) and
+/// fill metadata missing from the first copy (notably `duration`, which drives
+/// split-part detection). Source merges can legitimately return the same file
+/// twice; a duplicate must never become a fake two-part split.
+fn dedupe_stream_candidates(files: &mut Vec<crate::wp_data::WpFile>) {
+    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut unique: Vec<crate::wp_data::WpFile> = Vec::with_capacity(files.len());
+    for candidate in files.drain(..) {
+        if candidate.short_code.is_empty() {
+            unique.push(candidate);
+            continue;
+        }
+        if let Some(&index) = positions.get(&candidate.short_code) {
+            let existing = &mut unique[index];
+            existing.duration = existing.duration.max(candidate.duration);
+            existing.file_size = existing.file_size.max(candidate.file_size);
+            existing.added_date = existing.added_date.max(candidate.added_date);
+            if existing.part == 0 {
+                existing.part = candidate.part;
+            }
+            if existing.season_num == 0 {
+                existing.season_num = candidate.season_num;
+            }
+            if existing.episode_num == 0 {
+                existing.episode_num = candidate.episode_num;
+            }
+            if existing.title.is_empty() {
+                existing.title = candidate.title;
+            }
+            if existing.caption.is_empty() {
+                existing.caption = candidate.caption;
+            }
+            if existing.mime.is_empty() {
+                existing.mime = candidate.mime;
+            }
+            if existing.thumbnail.is_empty() {
+                existing.thumbnail = candidate.thumbnail;
+            }
+            if existing.match_title.is_none() {
+                existing.match_title = candidate.match_title;
+            }
+            if existing.release_group.is_none() {
+                existing.release_group = candidate.release_group;
+            }
+        } else {
+            positions.insert(candidate.short_code.clone(), unique.len());
+            unique.push(candidate);
+        }
+    }
+    *files = unique;
+}
+
 /// The shared tail of both stream paths: matcher → split parts → filters →
 /// sort → up to 100 playable items.
 #[allow(clippy::too_many_arguments)]
@@ -5092,13 +5144,30 @@ async fn build_streams_from_files(
     title: &str,
     year: &str,
     episode_media_id: &str,
-    files: Vec<crate::wp_data::WpFile>,
+    mut files: Vec<crate::wp_data::WpFile>,
     season: i32,
     episode: i32,
     upstream: Option<tokio::task::JoinHandle<Vec<Value>>>,
     policy: &crate::match_policy::MatchPolicy,
     force_movie: bool,
 ) -> Response {
+    // Policy-alias results are merged into the post-path candidate list after
+    // `resolve_episode_files()` has already deduplicated its own sources. Keep
+    // one row per short_code before split detection: two copies of the same
+    // file otherwise look like two identically named chunks, and
+    // `detect_parts_by_duration()` badges a normal single file as a split.
+    let before_dedupe = files.len();
+    dedupe_stream_candidates(&mut files);
+    if files.len() != before_dedupe {
+        log(
+            "stream: duplicate candidate rows collapsed",
+            &serde_json::json!({
+                "item_id": item_id,
+                "before": before_dedupe,
+                "after": files.len(),
+            }),
+        );
+    }
     // `force_movie` is set by a per-episode policy entry with media_type
     // "movie": the special is a film, so use the movie matcher/year guard and
     // season/episode 0 semantics while the stream is still returned under the
@@ -14217,5 +14286,42 @@ mod tests {
             "",
             &policy,
         ));
+    }
+}
+
+#[cfg(test)]
+mod candidate_dedupe_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_short_codes_collapse_and_keep_the_richer_metadata() {
+        let mut first = crate::wp_data::WpFile {
+            short_code: "fz5GLB".to_string(),
+            title: "Fathi.Gabrielle.2026.EP1.mp4".to_string(),
+            ..Default::default()
+        };
+        let second = crate::wp_data::WpFile {
+            short_code: "fz5GLB".to_string(),
+            title: "Fathi.Gabrielle.2026.EP1.mp4".to_string(),
+            duration: 2462,
+            file_size: 425_445_174,
+            match_title: Some("Fathi.Gabrielle.2026.EP1.mp4".to_string()),
+            ..Default::default()
+        };
+        let mut files = vec![first, second];
+        dedupe_stream_candidates(&mut files);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].short_code, "fz5GLB");
+        assert_eq!(files[0].duration, 2462);
+        assert_eq!(files[0].file_size, 425_445_174);
+        assert!(files[0].match_title.is_some());
+
+        first = crate::wp_data::WpFile {
+            short_code: "another".to_string(),
+            ..Default::default()
+        };
+        let mut two_distinct = vec![files[0].clone(), first];
+        dedupe_stream_candidates(&mut two_distinct);
+        assert_eq!(two_distinct.len(), 2);
     }
 }

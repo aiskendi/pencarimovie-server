@@ -199,10 +199,20 @@ impl L1 {
                 g.retain(|_, s| s.hard > t);
                 continue;
             }
+            // Resolve entries use NO_TTL, so as soon as the shard is full their
+            // huge hard deadline makes every short-lived stream list the first
+            // victim. Keep stream-list cache entries ahead of resolve rows;
+            // fall back to deadline order when only streams remain.
             let Some(key) = g
                 .iter()
+                .filter(|(k, _)| !k.starts_with("stream\u{1f}"))
                 .min_by_key(|(_, s)| s.hard)
                 .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    g.iter()
+                        .min_by_key(|(_, s)| s.hard)
+                        .map(|(k, _)| k.clone())
+                })
             else {
                 break;
             };
@@ -960,6 +970,26 @@ mod tests {
             );
         }
         assert!(c.len() > 0, "entries are kept");
+    }
+
+    #[test]
+    fn l1_stream_entries_survive_resolve_pressure() {
+        let c = L1::new(1);
+        let t = crate::storage::now();
+        let stream = ck("stream", "keep");
+        c.put(&stream, &json!({"streams": []}), t + 300, t + 300);
+        for i in 0..SHARDS * 8 {
+            c.put(
+                &ck("resolve", &format!("r{i}")),
+                &json!({"ok": 1}),
+                t + 10_000_000,
+                t + 10_000_000,
+            );
+        }
+        assert!(
+            c.get(&stream).is_some(),
+            "resolve NO_TTL entries must not evict stream-list entries"
+        );
     }
 
     #[test]

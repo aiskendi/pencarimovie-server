@@ -363,6 +363,33 @@ fn not_found_result(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The origin's verdict that this FILE is gone, for every caller: no bot holds a copy, or
+/// the code left the catalogue (`404`, `stage: "file_gone"`; older origins sent a `410`
+/// with the same sentence). It never says anything about the bot.
+///
+/// Narrower than [`not_found_result`] on purpose: "File ID not found for this request, try
+/// to Reset and enter new bot token" is about one bot's token, and another bot may serve.
+pub(crate) fn file_gone_verdict(v: &Value) -> bool {
+    if dead_bot_result(v) || dest_dead_verdict(v) || has_id(v) {
+        return false;
+    }
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+    text("stage").trim() == "file_gone" || text("message").contains("file not found for this request")
+}
+
+/// How long one bot's "the file is gone" answer is reused. Short, so a file that is
+/// uploaded again plays about a minute after the origin learns of it.
+const FILE_GONE_TTL: i64 = 60;
+
+pub(crate) fn remember_file_gone(short_code: &str, bot_id: &str) {
+    let key = cache_key(short_code, bot_id);
+    cache::put("file_gone", &key, &serde_json::json!(1), FILE_GONE_TTL, 0);
+}
+
+pub(crate) fn file_gone_for(short_code: &str, bot_id: &str) -> bool {
+    cache::get("file_gone", &cache_key(short_code, bot_id)).is_some()
+}
+
 /// Did the origin REFUSE the BOT, rather than the file?
 ///
 /// `bot_dead: true` is the origin's verdict carried in the body (`410` is the
@@ -2436,6 +2463,40 @@ mod tests {
         assert_eq!(hit["file_id_mt"], "AQADbatch");
         assert_eq!(hit["src_message_id"], 42);
         assert_eq!(hit["src_peer_id"], 987654321i64);
+    }
+
+    /// The body bot-app answers for a file nobody holds (2026-12-30).
+    #[test]
+    fn a_gone_file_is_about_the_file_and_never_the_bot() {
+        let gone = serde_json::json!({
+            "ok": 0, "short_code": "RmZiuQ", "bot_id": 8897924874i64, "retry_after": 0,
+            "message": "File not found for this request - no bot holds a copy of it any more. \
+                        Uploading it again restores playback.",
+            "stage": "file_gone", "why": "no_copy"
+        });
+        assert!(file_gone_verdict(&gone));
+        // Neither status may retire the bot: 410 is what the older origin sent.
+        assert!(!dead_verdict(&gone, 404));
+        assert!(!dead_verdict(&gone, 410));
+
+        for other in [
+            serde_json::json!({"ok": 0, "stage": "dest_dead", "bot_id": 1, "action": "reenroll"}),
+            serde_json::json!({"ok": 0, "bot_dead": true, "message": "File not found for this request"}),
+            serde_json::json!({"ok": 0, "message": "File ID not found for this request, try to Reset and enter new bot token."}),
+            serde_json::json!({"ok": 0, "message": "Server busy resolving file, please retry shortly."}),
+            serde_json::json!({"ok": 1, "file_id_mt": "AQADx"}),
+            Value::Null,
+        ] {
+            assert!(!file_gone_verdict(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_gone_file_is_remembered_per_bot() {
+        remember_file_gone("GoneT1", "111");
+        assert!(file_gone_for("GoneT1", "111"));
+        assert!(!file_gone_for("GoneT1", "222"));
+        assert!(!file_gone_for("GoneT2", "111"));
     }
 
     /// The origin's verdict on a DEAD BOT must be recognised without guessing

@@ -420,6 +420,10 @@ async fn resolve_download_target_inner(
             None => None,
         }
     };
+    // Asked less than a minute ago and the file was gone: do not ask again.
+    if cached_row.is_none() && crate::resolve::file_gone_for(short_code, bot_id) {
+        return Err(format!("{short_code} is gone: no bot holds a copy"));
+    }
     loop {
         attempts += 1;
         let (mut row, status) = if let Some(row) = cached_row.take() {
@@ -438,6 +442,12 @@ async fn resolve_download_target_inner(
                 .trim()
                 .to_string();
             return Err(format!("destination bot {bot_id} is dead: {reason}"));
+        }
+        // The FILE is gone, so `fresh=1` cannot help. Retrying it four times on every lane
+        // cost the origin ~700 requests a minute for one title (2026-12-30).
+        if crate::resolve::file_gone_verdict(&row) {
+            crate::resolve::remember_file_gone(short_code, bot_id);
+            return Err(format!("{short_code} is gone: no bot holds a copy (status {status})"));
         }
         let row = if fresh {
             metadata_row
@@ -3796,6 +3806,9 @@ async fn handle_split_download(
     let head = match head1 {
         Ok(v) => v,
         Err(e) => {
+            if crate::resolve::file_gone_for(&parts[0].short_code, &bot_id) {
+                return refuse_file_gone(ctx, started, &parts[0].short_code);
+            }
             log(
                 "split download: first head failed",
                 &serde_json::json!({"error": e, "short_code": first_code}),
@@ -3847,6 +3860,9 @@ async fn handle_split_download(
     let h2 = match head2 {
         Ok(h2) => h2,
         Err(e) => {
+            if crate::resolve::file_gone_for(&parts[1].short_code, &bot_id) {
+                return refuse_file_gone(ctx, started, &parts[1].short_code);
+            }
             log(
                 "split download: part 2 head failed - refusing to guess the layout",
                 &serde_json::json!({"error": e, "short_code": first_code, "parts": part_count}),
@@ -4412,6 +4428,66 @@ async fn first_lane_winner(
     }
 }
 
+/// Whether the lanes' answers mean the file is gone for everyone: at least one lane was
+/// told so, and no lane that could ask got a different answer. A busy or timed-out lane
+/// keeps the retryable 503, because it might still have served the file.
+fn all_lanes_say_gone(answers: impl IntoIterator<Item = (bool, bool)>) -> bool {
+    let mut gone_somewhere = false;
+    for (could_ask, gone) in answers {
+        if could_ask && !gone {
+            return false;
+        }
+        gone_somewhere |= gone;
+    }
+    gone_somewhere
+}
+
+/// [`all_lanes_say_gone`] over the lanes that just raced for this file. A lane whose bot
+/// is not booted, or was retired, never asked.
+async fn file_gone_on_every_lane(short_code: &str, raced: &[i32]) -> bool {
+    let Some(reg) = crate::lanes::registry() else {
+        return false;
+    };
+    let mut answers = Vec::new();
+    for lane in reg.lanes() {
+        if !raced.contains(&lane.api_id) {
+            continue;
+        }
+        let bot = lane.bot_id();
+        let could_ask = !bot.is_empty()
+            && !crate::session::is_bot_dead(&bot)
+            && lane.pool.get(&bot).await.is_some();
+        answers.push((could_ask, crate::resolve::file_gone_for(short_code, &bot)));
+    }
+    all_lanes_say_gone(answers)
+}
+
+const FILE_GONE_MESSAGE: &str =
+    "This file is no longer available: no bot holds a copy of it. Uploading it again restores playback.";
+
+/// `404` with no `Retry-After`: a player gives up on it. The `503 ORIGIN_BUSY` this
+/// replaces told it to come back every 5 s, forever. Never `410`, which means a dead bot.
+fn refuse_file_gone(ctx: &ReqCtx, started: std::time::Instant, short_code: &str) -> Response {
+    record_refusal(
+        ctx,
+        started,
+        404,
+        "FILE_GONE",
+        FILE_GONE_MESSAGE,
+        short_code,
+        serde_json::json!({}),
+    );
+    json_response(
+        404,
+        &serde_json::json!({
+            "ok": 0,
+            "error": "FILE_GONE",
+            "message": FILE_GONE_MESSAGE,
+            "short_code": short_code,
+        }),
+    )
+}
+
 /// The same message-first lane race `/api/download` runs. Thumbnail and download
 /// resolve the same file through the same winner lane and message anchor.
 pub(crate) struct ThumbnailLane {
@@ -4894,6 +4970,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     if !short_code.is_empty() {
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(preflight_hard_cap_secs());
+        let raced: Vec<i32> = lane_premint.keys().copied().collect();
         match first_lane_winner(&mut lane_premint, deadline).await {
             Some(io) => {
                 let target = io.target.read().await.clone();
@@ -4931,6 +5008,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     row,
                 });
                 winner_lane = Some(io);
+            }
+            None if file_gone_on_every_lane(&short_code, &raced).await => {
+                return refuse_file_gone(ctx, started, &short_code);
             }
             None => {
                 resolve_busy = Some(5);
@@ -8036,6 +8116,32 @@ mod tests {
         assert!(merged.get("file_id_mt").is_none());
         assert!(merged.get("file_id_tmp").is_none());
         assert_eq!(merged["title"], "Title");
+    }
+
+    #[test]
+    fn only_a_unanimous_gone_verdict_ends_the_download() {
+        let (gone, busy, never_asked) = ((true, true), (true, false), (false, false));
+        assert!(all_lanes_say_gone([gone, gone]));
+        assert!(all_lanes_say_gone([gone, never_asked]));
+        assert!(!all_lanes_say_gone([gone, busy]));
+        assert!(!all_lanes_say_gone([busy]));
+        assert!(!all_lanes_say_gone([never_asked]));
+        assert!(!all_lanes_say_gone([]));
+    }
+
+    /// A gone file must cost no request: this returns before any network call.
+    #[tokio::test]
+    async fn a_remembered_gone_file_is_not_asked_for_again() {
+        crate::resolve::remember_file_gone("GoneD1", "333");
+        for fresh in [false, true] {
+            let t0 = std::time::Instant::now();
+            let err = resolve_download_target("GoneD1", "333", 0, None, fresh)
+                .await
+                .err()
+                .expect("a gone file has no target");
+            assert!(err.contains("GoneD1 is gone"), "{err}");
+            assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        }
     }
 
     #[test]

@@ -9023,8 +9023,18 @@ async fn handle_catalog(ctx: &ReqCtx, path: &str) -> Response {
         && year.is_empty()
     {
         let row_type = if cat_id == TRENDING_MOVIE_CATALOG { "movie" } else { "series" };
-        let metas = build_trending_row(row_type, skip).await;
-        return stremio_json(200, &serde_json::json!({"metas": metas}), "no-store");
+        let body = crate::cache::fetch_cached("catalog", &cat_key, 600, 0, || async {
+            let metas = build_trending_row(row_type, skip).await;
+            let body = serde_json::json!({"metas": metas});
+            let nonempty = body
+                .get("metas")
+                .and_then(|m| m.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            (body, nonempty)
+        })
+        .await;
+        return stremio_json(200, &body, "no-store");
     }
     let mut params: Vec<(String, String)> = vec![
         ("limit".to_string(), limit.to_string()),

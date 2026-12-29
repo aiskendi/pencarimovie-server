@@ -200,12 +200,13 @@ impl L1 {
                 continue;
             }
             // Resolve entries use NO_TTL, so as soon as the shard is full their
-            // huge hard deadline makes every short-lived stream list the first
-            // victim. Keep stream-list cache entries ahead of resolve rows;
-            // fall back to deadline order when only streams remain.
+            // huge hard deadline makes every short-lived entry the first victim.
+            // Resolve is the least important cache here: evict it before stream,
+            // catalog, wp_ajax and every other prefix. Fall back to deadline
+            // order only when no resolve entries remain.
             let Some(key) = g
                 .iter()
-                .filter(|(k, _)| !k.starts_with("stream\u{1f}"))
+                .filter(|(k, _)| k.starts_with("resolve\u{1f}"))
                 .min_by_key(|(_, s)| s.hard)
                 .map(|(k, _)| k.clone())
                 .or_else(|| {

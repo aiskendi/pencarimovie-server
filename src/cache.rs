@@ -199,14 +199,14 @@ impl L1 {
                 g.retain(|_, s| s.hard > t);
                 continue;
             }
-            // Resolve entries use NO_TTL, so as soon as the shard is full their
-            // huge hard deadline makes every short-lived entry the first victim.
-            // Resolve is the least important cache here: evict it before stream,
-            // catalog, wp_ajax and every other prefix. Fall back to deadline
-            // order only when no resolve entries remain.
+            // Long-lived entries (resolve NO_TTL, mint_anchor 30 days) must not
+            // fill the whole shard and evict today's stream/catalog/search data.
+            // Evict anything with over an hour left first; short-lived entries
+            // keep the normal soonest-deadline eviction order.
+            const LONG_LIVED_SECS: i64 = 3600;
             let Some(key) = g
                 .iter()
-                .filter(|(k, _)| k.starts_with("resolve\u{1f}"))
+                .filter(|(_, s)| s.hard.saturating_sub(t) > LONG_LIVED_SECS)
                 .min_by_key(|(_, s)| s.hard)
                 .map(|(k, _)| k.clone())
                 .or_else(|| {
@@ -990,6 +990,27 @@ mod tests {
         assert!(
             c.get(&stream).is_some(),
             "resolve NO_TTL entries must not evict stream-list entries"
+        );
+    }
+
+    #[test]
+    fn l1_stream_entries_survive_mint_anchor_pressure() {
+        let c = L1::new(1);
+        let t = crate::storage::now();
+        let stream = ck("stream", "keep");
+        c.put(&stream, &json!({"streams": []}), t + 300, t + 300);
+        for i in 0..SHARDS * 8 {
+            let hard = t + 30 * 86_400;
+            c.put(
+                &ck("mint_anchor", &format!("m{i}")),
+                &json!({"anchor": i}),
+                hard,
+                hard,
+            );
+        }
+        assert!(
+            c.get(&stream).is_some(),
+            "mint_anchor long-lived entries must not evict stream-list entries"
         );
     }
 

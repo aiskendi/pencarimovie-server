@@ -95,6 +95,7 @@ static L2_MISSES: AtomicU64 = AtomicU64::new(0);
 static L2_PUTS: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
+static ACCESS_TICK: AtomicU64 = AtomicU64::new(0);
 
 /* ── L1 ──────────────────────────────────────────────────────────────────── */
 
@@ -103,6 +104,7 @@ struct Slot {
     exp: i64,
     hard: i64,
     bytes: usize,
+    used: u64,
 }
 
 struct L1 {
@@ -154,8 +156,8 @@ impl L1 {
     /// Fresh read: `Some` only while `now < exp`.
     fn get(&self, full: &str) -> Option<Arc<Value>> {
         let mut g = self.shard(full);
-        let slot = g.get(full)?;
         let t = now();
+        let slot = g.get_mut(full)?;
         if t >= slot.hard {
             g.remove(full);
             return None;
@@ -163,18 +165,20 @@ impl L1 {
         if t >= slot.exp {
             return None; // expired but still kept for `get_stale`
         }
+        slot.used = ACCESS_TICK.fetch_add(1, Ordering::Relaxed);
         Some(slot.v.clone())
     }
 
     /// Stale read: `Some` while `now < hard`.
     fn get_stale(&self, full: &str) -> Option<Arc<Value>> {
         let mut g = self.shard(full);
-        let slot = g.get(full)?;
         let t = now();
+        let slot = g.get_mut(full)?;
         if t >= slot.hard {
             g.remove(full);
             return None;
         }
+        slot.used = ACCESS_TICK.fetch_add(1, Ordering::Relaxed);
         Some(slot.v.clone())
     }
 
@@ -190,6 +194,7 @@ impl L1 {
                 exp,
                 hard,
                 bytes,
+                used: ACCESS_TICK.fetch_add(1, Ordering::Relaxed),
             },
         );
         // Only evict when the shard is actually over budget: expired entries
@@ -201,17 +206,18 @@ impl L1 {
             }
             // Long-lived entries (resolve NO_TTL, mint_anchor 30 days) must not
             // fill the whole shard and evict today's stream/catalog/search data.
-            // Evict anything with over an hour left first; short-lived entries
-            // keep the normal soonest-deadline eviction order.
+            // Evict anything with over an hour left first; among short-lived
+            // entries evict the least recently used so hot stream/catalog rows
+            // outlive one-off upstream metadata.
             const LONG_LIVED_SECS: i64 = 3600;
             let Some(key) = g
                 .iter()
                 .filter(|(_, s)| s.hard.saturating_sub(t) > LONG_LIVED_SECS)
-                .min_by_key(|(_, s)| s.hard)
+                .min_by_key(|(_, s)| s.used)
                 .map(|(k, _)| k.clone())
                 .or_else(|| {
                     g.iter()
-                        .min_by_key(|(_, s)| s.hard)
+                        .min_by_key(|(_, s)| s.used)
                         .map(|(k, _)| k.clone())
                 })
             else {
@@ -1011,6 +1017,39 @@ mod tests {
         assert!(
             c.get(&stream).is_some(),
             "mint_anchor long-lived entries must not evict stream-list entries"
+        );
+    }
+
+    #[test]
+    fn l1_short_lived_eviction_prefers_least_recently_used() {
+        let c = L1::new(2);
+        let t = crate::storage::now();
+        let stream = ck("stream", "hot");
+        c.put(&stream, &json!({"streams": []}), t + 300, t + 300);
+
+        let shard = |full: &str| (fnv1a(full) as usize) % SHARDS;
+        let mut cats = Vec::new();
+        for i in 0..10_000 {
+            let key = ck("up_cat", &format!("c{i}"));
+            if shard(&key) == shard(&stream) {
+                cats.push(key);
+                if cats.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(cats.len(), 2);
+        c.put(&cats[0], &json!(1), t + 600, t + 600);
+        assert!(c.get(&stream).is_some(), "touch the hot stream entry");
+        c.put(&cats[1], &json!(2), t + 600, t + 600);
+
+        assert!(
+            c.get(&stream).is_some(),
+            "hot stream entry must beat the least-recently-used upstream entry"
+        );
+        assert!(
+            c.get(&cats[0]).is_none(),
+            "the least-recently-used short-lived entry should be evicted"
         );
     }
 
